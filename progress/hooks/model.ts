@@ -8,8 +8,8 @@ export const SIZE_WORD: Record<Size, string> = { S: 'small', M: 'medium', L: 'la
 export const PALETTE = ['#6FA8FF', '#4FC1B0', '#B48CFF', '#F07AB0', '#E5C07B', '#7FD17F']
 export const MAIN_COLOR = 'claude'
 export const GREY = 'inactive'
-export const LINE = '━'
-export const SKIPPED_LINE = '╌'
+export const BLOCK = '█'
+export const SKIPPED_BLOCK = '░'
 /** Seconds one size unit takes before any subtask has finished. */
 export const DEFAULT_UNIT_MS = 60_000
 export const PAST_LIMIT = 5
@@ -461,38 +461,38 @@ function stepPieces(steps: Subtask[], width: number, color: string): Piece[] {
   const cells = split(width, steps.map(() => 1))
   return steps.map((s, i) => {
     const w = cells[i]!
-    if (s.status === 'done') return { text: LINE.repeat(w), color }
-    if (s.status === 'running') return { text: LINE.repeat(w), color, dim: true }
-    if (s.status === 'failed') return { text: LINE.repeat(w), color: 'error' }
-    if (s.status === 'skipped') return { text: SKIPPED_LINE.repeat(w), color: GREY }
-    return { text: LINE.repeat(w), color: GREY }
+    if (s.status === 'done') return { text: BLOCK.repeat(w), color }
+    if (s.status === 'running') return { text: BLOCK.repeat(w), color, dim: true }
+    if (s.status === 'failed') return { text: BLOCK.repeat(w), color: 'error' }
+    if (s.status === 'skipped') return { text: SKIPPED_BLOCK.repeat(w), color: GREY }
+    return { text: BLOCK.repeat(w), color: GREY }
   })
 }
 
 /** One subtask's cells: its status, and a stripe for each subagent on it. */
 export function subtaskPieces(plan: Plan, s: Subtask, width: number, now: number): Piece[] {
   if (width <= 0) return []
-  if (s.status === 'pending') return [{ text: LINE.repeat(width), color: GREY }]
-  if (s.status === 'skipped') return [{ text: SKIPPED_LINE.repeat(width), color: GREY }]
-  if (s.status === 'failed') return [{ text: LINE.repeat(width), color: 'error' }]
+  if (s.status === 'pending') return [{ text: BLOCK.repeat(width), color: GREY }]
+  if (s.status === 'skipped') return [{ text: SKIPPED_BLOCK.repeat(width), color: GREY }]
+  if (s.status === 'failed') return [{ text: BLOCK.repeat(width), color: 'error' }]
   const agents = s.agents.map((id) => plan.agents[id]).filter((a): a is AgentRun => !!a)
   if (agents.length > 0 && width >= agents.length) {
     const cells = split(width, agents.map(() => 1))
     return agents.flatMap((a, i) => {
       const w = cells[i]!
       const color = agentColor(a)
-      if (s.status === 'done' || a.status === 'completed') return [{ text: LINE.repeat(w), color }]
-      if (a.status === 'failed') return [{ text: LINE.repeat(w), color: 'error' }]
-      if (a.status === 'stopped') return [{ text: LINE.repeat(w), color: GREY }]
+      if (s.status === 'done' || a.status === 'completed') return [{ text: BLOCK.repeat(w), color }]
+      if (a.status === 'failed') return [{ text: BLOCK.repeat(w), color: 'error' }]
+      if (a.status === 'stopped') return [{ text: BLOCK.repeat(w), color: GREY }]
       if (a.steps && a.steps.length > 0 && w >= a.steps.length) return stepPieces(a.steps, w, color)
-      return [{ text: LINE.repeat(w), color, dim: true }]
+      return [{ text: BLOCK.repeat(w), color, dim: true }]
     })
   }
-  if (s.status === 'done') return [{ text: LINE.repeat(width), color: MAIN_COLOR }]
+  if (s.status === 'done') return [{ text: BLOCK.repeat(width), color: MAIN_COLOR }]
   const filled = width === 1 ? 1 : Math.min(width - 1, Math.max(1, Math.round(width * runningFraction(plan, s, now))))
   return [
-    { text: LINE.repeat(filled), color: MAIN_COLOR },
-    { text: LINE.repeat(width - filled), color: MAIN_COLOR, dim: true },
+    { text: BLOCK.repeat(filled), color: MAIN_COLOR },
+    { text: BLOCK.repeat(width - filled), color: MAIN_COLOR, dim: true },
   ]
 }
 

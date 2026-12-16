@@ -3,11 +3,11 @@
 A minimal progress bar for Claude Code. When Claude takes on work with about
 three or more steps, or uses subagents, it sends a plan through the plugin's
 `progress` tool: milestones holding subtasks, each sized S, M or L. The plugin
-draws that plan as one thin line above the prompt and keeps it current as
+draws that plan as one bar of blocks above the prompt and keeps it current as
 Claude works.
 
 ```
-━━━━ ━━━━━━━━━ ◆ ━━━━━━━━━━━━ ━━━━━━━━ ━━━━━━━━ ◆ ━━━━━━━━ ━━━━ ◆
+████ █████████ ◆ ████████████ ████████ ████████ ◆ ████████ ████ ◆
 ```
 
 - A segment's width follows its size (S : M : L = 1 : 2 : 3).
@@ -15,7 +15,7 @@ Claude works.
   its own color. A subtask shared by subagents splits into a stripe for each;
   a subagent that planned its own steps shows them inside its stripe.
 - Fill says how far along it is: solid is done, dim is running, grey is
-  pending, red is failed, dashed is skipped.
+  pending, red is failed, shaded (░) is skipped.
 - ` ◆ ` marks the end of each milestone.
 
 Click any segment (or press ctrl+x tab, then the arrow keys and Enter) to open
