@@ -1,0 +1,11 @@
+{
+  "name": "andrii-plugins",
+  "owner": { "name": "Andrii" },
+  "plugins": [
+    {
+      "name": "progress",
+      "source": "./progress",
+      "description": "A minimal progress bar above the prompt for Claude's multi-step work; click it for details in a side pane"
+    }
+  ]
+}
