@@ -16,20 +16,23 @@ import {
   applyAgentAction,
   applyUpdates,
   argOf,
-  buildPlan,
   counts,
   endCall,
   findSubtask,
   finishPlan,
-  firstPending,
   fit,
   fmtClock,
   fmtDuration,
   glyphOf,
+  hostFor,
+  isTerminal,
   layoutBar,
   nextHint,
   planText,
+  rekeyCalls,
+  replan,
   resultOf,
+  retire,
   statsLine,
   subtaskPieces,
   unitMs,
@@ -61,7 +64,7 @@ How:
 3. action "add" when the work grows: subtasks for an existing milestone ("milestone": "2"), or a new milestone ("title" and "subtasks").
 4. action "finish" to stop early: what has not ended is marked skipped.
 
-Tool calls you and your subagents make are filed under the running subtask by themselves. A plan carries over the user's follow-up messages; for a new task send a new plan. Sending a plan again with the same subtask titles keeps their progress. A subagent with several steps of its own may send its own plan: it shows inside its segment.`
+Tool calls you and your subagents make are filed under the running subtask by themselves. A plan carries over the user's follow-up messages; for a new task send a new plan. Sending a plan again with the same subtask titles keeps their progress. When you send subagents for different subtasks, start each Agent description with its subtask id ("2.1 Review the model"), so each is filed under its own. A subagent with several steps of its own may send its own plan: it shows inside its segment.`
 
 const SUBTASK_SCHEMA = {
   type: 'object',
@@ -109,7 +112,10 @@ const INPUT_SCHEMA = {
 
 const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T
 
-/** Files a subagent under the subtask its parent is on, the first time it is seen. */
+/**
+ * Files a subagent under its subtask (see hostFor) when it is spawned, or at
+ * its first tool call for one no spawn hook saw.
+ */
 async function attachAgent($: $, agentId: string, now: number): Promise<AgentRun | undefined> {
   const b = await read($, board)
   const plan = b.current
@@ -121,8 +127,7 @@ async function attachAgent($: $, agentId: string, now: number): Promise<AgentRun
   const saved = await saveBoard($, (bd) => {
     const p = bd.current
     if (!p || p.finishedAt || p.agents[agentId]) return bd
-    const parent = info.parentId ? p.agents[info.parentId] : undefined
-    const host = parent ? findSubtask(p, parent.subtaskId) : (activeSubtask(p) ?? firstPending(p))
+    const host = hostFor(p, info.description, info.parentId ? p.agents[info.parentId] : undefined)
     if (!host) return bd
     const next = clone(p)
     const s = findSubtask(next, host.id)!
@@ -150,6 +155,28 @@ async function openPane($: $, selected?: string): Promise<void> {
   await $.ui.open({ id: PANE, title: 'Progress' })
 }
 
+/**
+ * A segment's click: opens the pane at that subtask, or closes it when it is
+ * already showing that subtask. Whether the pane shows is asked of the engine,
+ * so a pane the person closed by its own mark still reopens on the next click.
+ */
+async function toggleAt($: $, id: string): Promise<void> {
+  const v = await read($, view)
+  const isShown = (await $.ui.panes()).some((p) => p.id === PANE && p.isShown)
+  if (isShown && v.selected === id) {
+    await update($, view, (x) => ({ ...x, isPaneOpen: false }))
+    await $.ui.close({ id: PANE })
+    return
+  }
+  await openPane($, id)
+}
+
+/** Clears the bar: the current plan ends and joins the earlier ones. */
+const putAway = (bd: Board, now: number): Board => ({
+  current: null,
+  past: bd.current ? [retire(bd.current, now, 'Cleared'), ...bd.past].slice(0, PAST_LIMIT) : bd.past,
+})
+
 function defaultSelection(plan: Plan): string {
   const subs = allSubtasks(plan)
   return (activeSubtask(plan) ?? [...subs].reverse().find((s) => s.status !== 'pending') ?? subs[0])?.id ?? ''
@@ -164,17 +191,24 @@ async function runMainAction($: $, input: Record<string, unknown>, now: number):
   let message = ''
   let error = ''
   if (action === 'plan') {
+    let carried: { planId: string; moved: Record<string, string> } | undefined
     await saveBoard($, (bd) => {
-      const made = buildPlan(input, now, bd.current)
-      if (typeof made === 'string') {
-        error = made
+      const r = replan(input, now, bd.current)
+      if (typeof r === 'string') {
+        error = r
         return bd
       }
       error = ''
+      const made = r.plan
       message = planText(made)
-      const replaced = bd.current && bd.current.id !== made.id ? [{ ...bd.current, finishedAt: bd.current.finishedAt ?? now }] : []
+      carried = bd.current && bd.current.id === made.id ? { planId: made.id, moved: r.moved } : undefined
+      const replaced = bd.current && bd.current.id !== made.id ? [retire(bd.current, now, 'Replaced by a new plan')] : []
       return { current: made, past: [...replaced, ...bd.past].slice(0, PAST_LIMIT) }
     })
+    if (carried) {
+      const { planId, moved } = carried
+      await update($, calls, (c) => rekeyCalls(c, planId, moved))
+    }
     if (!error) await update($, view, (v) => ({ ...v, selected: '', openCall: '' }))
   } else if (action === 'update' || action === 'add' || action === 'finish') {
     await saveBoard($, (bd) => {
@@ -268,7 +302,8 @@ export const register: Register = (on) => {
 
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') {
-      await saveBoard($, (bd) => ({ current: null, past: bd.current ? [bd.current, ...bd.past].slice(0, PAST_LIMIT) : bd.past }))
+      const now = await $.clock.now()
+      await saveBoard($, (bd) => putAway(bd, now))
       await update($, calls, () => ({}))
     }
     return next(e)
@@ -309,6 +344,14 @@ export const register: Register = (on) => {
     return r
   }).catch(($, e, next) => next(e))
 
+  // A subagent is filed when it starts, while the subtask it was sent for is
+  // known, even if its first tool call comes after Claude has moved on.
+  on('agent.spawn', async ($, e, next) => {
+    const r = await next(e)
+    if (r.agentId) await attachAgent($, r.agentId, await $.clock.now())
+    return r
+  }).catch(($, e, next) => next(e))
+
   // A subagent's report, kept for the pane; what the parent gets is unchanged.
   on('agent.report', async ($, e, next) => {
     const r = await next(e)
@@ -329,7 +372,8 @@ export const register: Register = (on) => {
 
   on('command.run', { command: 'progress' }, async ($, e) => {
     if (e.args.trim() === 'clear') {
-      await saveBoard($, (bd) => ({ current: null, past: bd.current ? [bd.current, ...bd.past].slice(0, PAST_LIMIT) : bd.past }))
+      const now = await $.clock.now()
+      await saveBoard($, (bd) => putAway(bd, now))
       await $.ui.close({ id: PANE })
       return { text: 'Progress bar cleared.' }
     }
@@ -359,7 +403,7 @@ export const register: Register = (on) => {
           const s = findSubtask(plan, it.id)
           const isSelected = v.isPaneOpen && v.selected === it.id
           return (
-            <Button key={`seg-${it.id}`} plain label={`${it.id} ${s?.title ?? ''}: ${s?.status ?? ''}`} onPress={() => openPane($, it.id)}>
+            <Button key={`seg-${it.id}`} plain label={`${it.id} ${s?.title ?? ''}: ${s?.status ?? ''}`} onPress={() => toggleAt($, it.id)}>
               {it.pieces.map((p) => (
                 <Text color={p.color} dimColor={p.dim} underline={isSelected}>
                   {p.text}
@@ -394,7 +438,11 @@ export const register: Register = (on) => {
     const row = (s: Subtask) => {
       const isSel = sel?.id === s.id
       const color = s.status === 'failed' ? 'error' : s.status === 'pending' || s.status === 'skipped' ? GREY : s.agents[0] && plan.agents[s.agents[0]] ? agentColor(plan.agents[s.agents[0]]!) : MAIN_COLOR
-      const time = s.startedAt ? fmtDuration((s.endedAt ?? now) - s.startedAt) : `~${fmtDuration(UNITS[s.size] * unitMs(plan)).replace(/ \d+s$/, '')}`
+      const time = s.startedAt
+        ? fmtDuration((s.endedAt ?? now) - s.startedAt)
+        : isTerminal(s.status)
+          ? ''
+          : `~${fmtDuration(UNITS[s.size] * unitMs(plan)).replace(/ \d+s$/, '')}`
       const mini = miniW ? subtaskPieces(plan, s, UNITS[s.size] * 4, now) : []
       const pad = miniW ? miniW - UNITS[s.size] * 4 : 0
       return (
@@ -421,7 +469,9 @@ export const register: Register = (on) => {
       const ranFor = s.startedAt ? fmtDuration((s.endedAt ?? now) - s.startedAt) : ''
       const est = fmtDuration(UNITS[s.size] * unitMs(plan))
       const timing = !s.startedAt
-        ? `not started · estimate ~${est}`
+        ? s.endedAt
+          ? `${s.status} at ${fmtClock(s.endedAt)}${s.status === 'done' ? ' · not timed: never marked running' : ''}`
+          : `not started · estimate ~${est}`
         : s.endedAt
           ? `started ${fmtClock(s.startedAt)} · took ${ranFor}`
           : `started ${fmtClock(s.startedAt)} · ${ranFor} so far · estimate ~${est}`

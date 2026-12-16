@@ -21,8 +21,13 @@ Claude works.
 Click any segment (or press ctrl+x tab, then the arrow keys and Enter) to open
 the side pane at that subtask: its description, status and timing, the
 subagents on it with their reports, and every tool call made under it (click a
-call for its output). `/progress` opens the pane too; `/progress clear` hides
-the bar.
+call for its output). Clicking the segment the pane already shows closes it.
+`/progress` opens the pane too; `/progress clear` hides the bar and ends the
+plan.
+
+A subagent is filed under the subtask it was sent for: Claude starts its
+description with the subtask id ("2.1 Review the model"), so parallel
+subagents on different subtasks each land on their own.
 
 A plan carries over your follow-up messages and comes back with `--resume`. A
 finished plan stays dimmed until the next one starts; the pane lists earlier

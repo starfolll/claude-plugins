@@ -39,15 +39,42 @@ function subtaskFrom(input: SubtaskInput, id: string): Subtask | string {
 }
 
 /**
- * A new plan from the tool's input. Where the plan it replaces is unfinished,
- * a subtask with the same title keeps its status, timing and agents, so a
- * re-sent plan reads as a change to the old one.
+ * Pairs each new subtask with at most one old one of the same title: first
+ * within a milestone of the same title, then anywhere. Answers new id → old.
  */
-export function buildPlan(input: { title?: unknown; milestones?: unknown }, now: number, previous: Plan | null): Plan | string {
+function matchTitles(previous: Milestone[], next: Milestone[]): Map<string, Subtask> {
+  const pool = previous.flatMap((m) => m.subtasks.map((s) => ({ s, milestone: m.title.toLowerCase(), isUsed: false })))
+  const pairs = new Map<string, Subtask>()
+  const pass = (sameMilestone: boolean) => {
+    for (const m of next) {
+      for (const s of m.subtasks) {
+        if (pairs.has(s.id)) continue
+        const title = s.title.toLowerCase()
+        const hit = pool.find((o) => !o.isUsed && o.s.title.toLowerCase() === title && (!sameMilestone || o.milestone === m.title.toLowerCase()))
+        if (!hit) continue
+        hit.isUsed = true
+        pairs.set(s.id, hit.s)
+      }
+    }
+  }
+  pass(true)
+  pass(false)
+  return pairs
+}
+
+/**
+ * A new plan from the tool's input, and where each carried subtask moved
+ * (old id → new id). Where the plan it replaces is unfinished, a subtask with
+ * the same title keeps its status, timing and agents, so a re-sent plan reads
+ * as a change to the old one.
+ */
+export function replan(
+  input: { title?: unknown; milestones?: unknown },
+  now: number,
+  previous: Plan | null,
+): { plan: Plan; moved: Record<string, string> } | string {
   const milestones = Array.isArray(input.milestones) ? (input.milestones as MilestoneInput[]) : []
   if (milestones.length === 0) return 'a plan needs at least one milestone'
-  const old = new Map<string, Subtask>()
-  if (previous && !previous.finishedAt) for (const s of allSubtasks(previous)) old.set(s.title.toLowerCase(), s)
   const out: Milestone[] = []
   for (const [mi, m] of milestones.entries()) {
     const id = String(mi + 1)
@@ -58,30 +85,63 @@ export function buildPlan(input: { title?: unknown; milestones?: unknown }, now:
     for (const [si, s] of subs.entries()) {
       const made = subtaskFrom(s, `${id}.${si + 1}`)
       if (typeof made === 'string') return made
-      const kept = old.get(made.title.toLowerCase())
-      subtasks.push(kept ? { ...made, status: kept.status, note: kept.note, startedAt: kept.startedAt, endedAt: kept.endedAt, agents: kept.agents } : made)
+      subtasks.push(made)
     }
     out.push({ id, title, subtasks })
   }
+  const open = previous && !previous.finishedAt ? previous : null
+  const pairs = open ? matchTitles(open.milestones, out) : new Map<string, Subtask>()
+  const moved: Record<string, string> = {}
+  for (const m of out) {
+    m.subtasks = m.subtasks.map((s) => {
+      const kept = pairs.get(s.id)
+      if (!kept) return s
+      moved[kept.id] = s.id
+      const timing = { ...(kept.startedAt ? { startedAt: kept.startedAt } : {}), ...(kept.endedAt ? { endedAt: kept.endedAt } : {}) }
+      return { ...s, status: kept.status, ...(kept.note ? { note: kept.note } : {}), ...timing, agents: [...kept.agents] }
+    })
+  }
   const carried = out.some((m) => m.subtasks.some((s) => s.status !== 'pending'))
-  const keep = carried && previous && !previous.finishedAt ? previous : null
+  const keep = carried ? open : null
   const agents: Record<string, AgentRun> = {}
   if (keep) {
     // An agent keeps working under its subtask's new id.
-    const byOldId = new Map(allSubtasks(keep).map((s) => [s.id, s.title.toLowerCase()]))
-    const byTitle = new Map(out.flatMap((m) => m.subtasks).map((s) => [s.title.toLowerCase(), s.id]))
     for (const a of Object.values(keep.agents)) {
-      const newId = byTitle.get(byOldId.get(a.subtaskId) ?? '')
+      const newId = moved[a.subtaskId]
       if (newId) agents[a.id] = { ...a, subtaskId: newId }
     }
   }
-  return {
+  const plan: Plan = {
     id: keep ? keep.id : String(now),
     title: text(input.title, 100) || 'Plan',
     milestones: out,
     agents,
     startedAt: keep ? keep.startedAt : now,
   }
+  return { plan, moved: keep ? moved : {} }
+}
+
+export function buildPlan(input: { title?: unknown; milestones?: unknown }, now: number, previous: Plan | null): Plan | string {
+  const r = replan(input, now, previous)
+  return typeof r === 'string' ? r : r.plan
+}
+
+/**
+ * Tool calls follow their subtask when a re-sent plan renumbers it. A plan's
+ * calls under an id no subtask carried over are dropped, so a new subtask that
+ * took that id starts with none.
+ */
+export function rekeyCalls(all: Calls, planId: string, moved: Record<string, string>): Calls {
+  const prefix = `${planId}/`
+  const out: Calls = {}
+  for (const [key, list] of Object.entries(all)) {
+    if (!key.startsWith(prefix)) out[key] = list
+    else {
+      const to = moved[key.slice(prefix.length)]
+      if (to) out[`${prefix}${to}`] = list
+    }
+  }
+  return out
 }
 
 export const allSubtasks = (plan: Plan): Subtask[] => plan.milestones.flatMap((m) => m.subtasks)
@@ -107,10 +167,13 @@ function setStatus(s: Subtask, status: Status, note: string, now: number): void 
     if (!s.startedAt || s.endedAt) s.startedAt = now
     delete s.endedAt
   } else {
-    s.startedAt ??= now
+    // One that ends without having run keeps no start: it was never timed.
     s.endedAt = now
   }
 }
+
+/** Ran for a measurable time: marked running, then ended later. */
+export const isTimed = (s: Subtask): boolean => s.startedAt !== undefined && s.endedAt !== undefined && s.endedAt > s.startedAt
 
 const STATUSES: readonly Status[] = ['pending', 'running', 'done', 'failed', 'skipped']
 
@@ -178,6 +241,37 @@ export function finishPlan(plan: Plan, now: number, note: string): Plan {
   return { ...next, finishedAt: next.finishedAt ?? now }
 }
 
+/** Puts a plan away: one still open ends now, and what has not ended is skipped. */
+export function retire(plan: Plan, now: number, note: string): Plan {
+  return plan.finishedAt ? plan : finishPlan(plan, now, note)
+}
+
+// --- Which subtask a subagent works on ---
+
+const words = (s: string): Set<string> => new Set(s.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3))
+
+/**
+ * The subtask a new subagent is filed under: its parent agent's; else the
+ * subtask id its description starts with ("2.1 Review the model"); else, with
+ * several running, the one whose title shares the most words with the
+ * description; else the one Claude started last; else the first pending.
+ */
+export function hostFor(plan: Plan, description: string, parent?: AgentRun): Subtask | undefined {
+  const viaParent = parent ? findSubtask(plan, parent.subtaskId) : undefined
+  if (viaParent) return viaParent
+  const named = /^\s*[[(]?(\d+\.\d+)(?![.\d]*\d)/.exec(description)?.[1]
+  const byId = named ? findSubtask(plan, named) : undefined
+  if (byId) return byId
+  const running = allSubtasks(plan).filter((s) => s.status === 'running')
+  if (running.length > 1) {
+    const asked = words(description)
+    const score = (s: Subtask) => [...words(s.title)].filter((w) => asked.has(w)).length
+    const ranked = running.map((s) => ({ s, n: score(s) })).sort((a, b) => b.n - a.n)
+    if (ranked[0]!.n > 0 && ranked[0]!.n > (ranked[1]?.n ?? 0)) return ranked[0]!.s
+  }
+  return activeSubtask(plan) ?? firstPending(plan)
+}
+
 // --- A subagent's own plan: flat steps numbered 1, 2, 3 ---
 
 export function buildSteps(input: { milestones?: unknown }): Subtask[] | string {
@@ -235,8 +329,8 @@ export function unitMs(plan: Plan): number {
   let ms = 0
   let units = 0
   for (const s of allSubtasks(plan)) {
-    if (s.status === 'done' && s.startedAt && s.endedAt) {
-      ms += s.endedAt - s.startedAt
+    if (s.status === 'done' && isTimed(s)) {
+      ms += s.endedAt! - s.startedAt!
       units += UNITS[s.size]
     }
   }
@@ -251,7 +345,7 @@ export function elapsed(plan: Plan, now: number): number {
 export function timeLeft(plan: Plan, now: number): number | undefined {
   if (plan.finishedAt) return 0
   const subs = allSubtasks(plan)
-  if (!subs.some((s) => s.status === 'done')) return undefined
+  if (!subs.some((s) => s.status === 'done' && isTimed(s))) return undefined
   const per = unitMs(plan)
   let left = 0
   for (const s of subs) {
@@ -335,10 +429,11 @@ export function addCall(all: Calls, key: string, call: Call): Calls {
   return { ...all, [key]: [...list, call].slice(-CALLS_PER_SUBTASK) }
 }
 
+/** Ends a call where it was filed, or wherever a re-sent plan moved it since. */
 export function endCall(all: Calls, key: string, id: string, patch: Partial<Call>): Calls {
-  const list = all[key]
-  if (!list) return all
-  return { ...all, [key]: list.map((c) => (c.id === id ? { ...c, ...patch, isRunning: false } : c)) }
+  const where = all[key]?.some((c) => c.id === id) ? key : Object.keys(all).find((k) => all[k]!.some((c) => c.id === id))
+  if (!where) return all
+  return { ...all, [where]: all[where]!.map((c) => (c.id === id ? { ...c, ...patch, isRunning: false } : c)) }
 }
 
 // --- The bar ---

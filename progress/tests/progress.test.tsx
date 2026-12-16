@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { AgentInfo, On, ToolCallInput } from 'claude-code'
 
-import { buildPlan, layoutBar } from '../hooks/model'
+import { PALETTE, applyUpdates, buildPlan, hostFor, layoutBar, rekeyCalls, replan, timeLeft, unitMs } from '../hooks/model'
 import type { Plan } from '../types'
 
 const TOOL = 'mcp__progress__progress'
@@ -52,18 +52,26 @@ const run = ($: Engine, input: Record<string, unknown>) =>
 /** The engine beneath the plugin: registrations, panes, the agent list and the tools. */
 function engine(on: On, agents: { id: string; description: string; type: string; parentId?: string }[] = []) {
   const opened: string[] = []
+  const shown = new Set<string>()
   on('command.register', () => ({ value: { command: 'progress' } }))
   on('tool.register', () => ({ value: { tool: TOOL } }))
   on('ui.open', (_, e) => {
     opened.push(e.id)
+    shown.add(e.id)
     return { value: { isPlaced: true } }
   })
-  on('ui.close', () => ({ value: undefined }))
+  on('ui.close', (_, e) => {
+    shown.delete(e.id)
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({ value: [...shown].map((id) => ({ id, title: 'Progress', isShown: true, isFocused: false })) as never }))
   on('agent.list', () => ({ value: agents.map((a) => ({ ...a, status: 'running' })) as unknown as AgentInfo[] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.call', (_, e) => ({ result: {}, text: `ran ${String(e.tool)}\nsecond line` }))
   on('agent.report', (_, e) => ({ text: e.text }))
-  return { opened }
+  // The Agent tool: starts the listed agent its description names.
+  on('agent.spawn', (_, e) => ({ model: 'opus', agentId: agents.find((a) => a.description === e.description)?.id }))
+  return { opened, shown }
 }
 
 test('a plan draws one segment per subtask and ◆ after each milestone', async ($, on) => {
@@ -121,6 +129,27 @@ test('pressing a segment opens the pane at that subtask, with its tool calls', a
     expect(call?.text).toContain('npx jest checkout')
     await pane.unmount()
   }
+})
+
+test('clicking the segment the pane shows closes it; another segment switches it', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  const { shown } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await run($, PLAN)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await band.press({ key: 'seg-1.1' })
+  expect(shown.has('progress')).toBe(true)
+  await band.press({ key: 'seg-1.2' })
+  expect(shown.has('progress')).toBe(true)
+  await band.press({ key: 'seg-1.2' })
+  expect(shown.has('progress')).toBe(false)
+  // Closed by the person's own mark: the next click opens it again.
+  await band.press({ key: 'seg-1.2' })
+  expect(shown.has('progress')).toBe(true)
+  shown.delete('progress')
+  await band.press({ key: 'seg-1.2' })
+  expect(shown.has('progress')).toBe(true)
+  await band.unmount()
 })
 
 test('a subagent is filed under the running subtask in its own color, with its report', async ($, on) => {
@@ -181,4 +210,141 @@ test('re-sending a plan with the same titles keeps their progress', () => {
   expect(again.id).toBe(first.id)
   expect(again.milestones[0]!.subtasks[0]!.status).toBe('done')
   expect(again.milestones[2]!.subtasks[0]!.id).toBe('3.1')
+})
+
+test('a re-sent plan that renumbers subtasks keeps their tool calls with them', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await run($, PLAN)
+  await run($, { action: 'update', updates: [{ id: '1.2', status: 'running' }] })
+  await $.tool.call({ tool: 'Bash', command: 'grep -rn sleep tests', tool_use_id: 'race1' })
+  // "Add logging" goes in before "Find the race", which becomes 1.3.
+  const again = { ...PLAN, milestones: [{ ...PLAN.milestones[0]!, subtasks: [PLAN.milestones[0]!.subtasks[0]!, { title: 'Add logging', size: 'S' }, PLAN.milestones[0]!.subtasks[1]!] }, PLAN.milestones[1]!] }
+  expect(String((await run($, again) as { result?: unknown }).result)).toContain('1.3 Find the race (M, running)')
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: 'row-1.3' })
+  expect((await pane.find({ key: 'call-race1' }))?.text).toContain('grep -rn sleep tests')
+  await pane.press({ key: 'row-1.2' })
+  expect(await pane.find({ key: 'call-race1' })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: 'No tool calls yet' })).toBeDefined()
+  await pane.unmount()
+
+  // The pure step: ids no subtask carried are dropped, other plans' are kept.
+  const c = { id: 'x', tool: 'Bash', arg: '', res: '', out: [], by: 'main' }
+  expect(rekeyCalls({ 'p/1.2': [c], 'p/1.3': [c], 'q/1.2': [c] }, 'p', { '1.2': '1.3' })).toEqual({ 'p/1.3': [c], 'q/1.2': [c] })
+})
+
+test('subagents spawned for different running subtasks are each filed under their own', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  engine(on, [
+    { id: 'a1', description: '1.1 Loop the test', type: 'Explore' },
+    { id: 'a2', description: 'Find the race in checkout', type: 'Explore' },
+    { id: 'a3', description: 'Await the mock properly', type: 'general-purpose' },
+  ])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await run($, PLAN)
+  await run($, { action: 'update', updates: [{ id: '1.1', status: 'running' }, { id: '1.2', status: 'running' }, { id: '2.1', status: 'running' }] })
+  for (const description of ['1.1 Loop the test', 'Find the race in checkout', 'Await the mock properly']) {
+    const call = { tool_use_id: `spawn-${description}`, prompt: 'go', description, subagentType: 'Explore', parentModel: 'opus', background: false, fork: false }
+    await $.agent.spawn({ ...call, provider: { plugin: 'engine', tier: 'builtin' } } as never)
+  }
+  // Claude moves on before a1's first call: it stays where it was sent.
+  await run($, { action: 'update', updates: [{ id: '1.1', status: 'done' }] })
+  await $.tool.call({ tool: 'Bash', command: 'npx jest checkout', tool_use_id: 'a1call', agentId: 'a1' })
+
+  // Each segment is drawn in its own agent's color: a1, a2, a3 in that order.
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  for (const [seg, color] of [['seg-1.1', PALETTE[0]], ['seg-1.2', PALETTE[1]], ['seg-2.1', PALETTE[2]]] as const) {
+    expect(colorsOf(await band.find({ key: seg }))).toEqual([color])
+  }
+  await band.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: 'row-1.1' })
+  expect(await pane.find({ key: 'call-a1call' })).toBeDefined()
+  await pane.unmount()
+})
+
+/** The colors a drawn node's text is in. */
+function colorsOf(node: unknown): string[] {
+  const out = new Set<string>()
+  const walk = (n: unknown) => {
+    if (!n || typeof n !== 'object') return
+    const { props, children } = n as { props?: { color?: string }; children?: unknown[] }
+    if (props?.color) out.add(props.color)
+    for (const c of children ?? []) walk(c)
+  }
+  walk(node)
+  return [...out]
+}
+
+test('which subtask a subagent is filed under', () => {
+  const plan = buildPlan(PLAN, 0, null) as Plan
+  const all = applyUpdates(plan, [{ id: '1.1', status: 'running' }, { id: '1.2', status: 'running' }], 10).plan
+  expect(hostFor(all, '2.1 Fix it')?.id).toBe('2.1')
+  expect(hostFor(all, '[1.1] Loop')?.id).toBe('1.1')
+  expect(hostFor(all, 'Look for the race')?.id).toBe('1.2')
+  // No word in common, or a version number: the subtask started last.
+  expect(hostFor(all, 'Check v1.2.3 notes')?.id).toBe('1.2')
+  expect(hostFor(plan, 'anything')?.id).toBe('1.1')
+})
+
+test('a subtask marked done without running is not timed, and does not skew the pace', () => {
+  const plan = buildPlan(
+    { title: 'x', milestones: [{ title: 'm', subtasks: [{ title: 'a', size: 'M' }, { title: 'b', size: 'S' }, { title: 'c', size: 'S' }, { title: 'd', size: 'L' }] }] },
+    0,
+    null,
+  ) as Plan
+  let p = applyUpdates(plan, [{ id: '1.1', status: 'running' }], 1_000).plan
+  p = applyUpdates(p, [{ id: '1.1', status: 'done' }, { id: '1.2', status: 'done' }, { id: '1.3', status: 'skipped' }], 241_000).plan
+  expect(p.milestones[0]!.subtasks[1]!.startedAt).toBeUndefined()
+  expect(p.milestones[0]!.subtasks[2]!.startedAt).toBeUndefined()
+  expect(unitMs(p)).toBe(120_000)
+  expect(timeLeft(p, 241_000)).toBe(360_000)
+  // Nothing timed yet: no estimate rather than a wrong one.
+  const direct = applyUpdates(plan, [{ id: '1.1', status: 'done' }], 5_000).plan
+  expect(timeLeft(direct, 5_000)).toBeUndefined()
+})
+
+test('a cleared plan ends: its clock stops and what was open is skipped', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await run($, PLAN)
+  await run($, { action: 'update', updates: [{ id: '1.1', status: 'running' }] })
+  await clock.advance(60_000)
+  await $.command.run({ command: 'progress', args: 'clear' } as never)
+  await clock.advance(600_000)
+  await $.command.run({ command: 'progress', args: '' } as never)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: /0\/3 done · finished in 1m 00s/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /left/ })).toBeUndefined()
+  await pane.unmount()
+})
+
+test('repeated titles are matched one to one when a plan is re-sent', () => {
+  const twice = {
+    title: 'x',
+    milestones: [
+      { title: 'Build', subtasks: [{ title: 'Run tests', size: 'S' }] },
+      { title: 'Ship', subtasks: [{ title: 'Run tests', size: 'S' }] },
+    ],
+  }
+  const first = buildPlan(twice, 0, null) as Plan
+  const p = applyUpdates(first, [{ id: '1.1', status: 'running' }], 0).plan
+  const done = applyUpdates(p, [{ id: '1.1', status: 'done' }], 30_000).plan
+  done.milestones[0]!.subtasks[0]!.agents = ['a1']
+  const again = replan(twice, 40_000, done)
+  if (typeof again === 'string') throw new Error(again)
+  const [build, ship] = again.plan.milestones.map((m) => m.subtasks[0]!)
+  expect(build!.status).toBe('done')
+  expect(ship!.status).toBe('pending')
+  expect(ship!.agents).toEqual([])
+  expect(build!.agents).not.toBe(done.milestones[0]!.subtasks[0]!.agents)
+  // Milestones swapped: each "Run tests" still keeps its own state.
+  const swapped = replan({ ...twice, milestones: [twice.milestones[1]!, twice.milestones[0]!] }, 50_000, done)
+  if (typeof swapped === 'string') throw new Error(swapped)
+  expect(swapped.plan.milestones.map((m) => `${m.title}:${m.subtasks[0]!.status}`)).toEqual(['Ship:pending', 'Build:done'])
+  expect(swapped.moved).toEqual({ '1.1': '2.1', '2.1': '1.1' })
 })
