@@ -431,7 +431,7 @@ export const register: Register = (on) => {
     const sel = findSubtask(plan, v.selected) ?? findSubtask(plan, defaultSelection(plan))
     const pick = (id: string) => update($, view, (x) => ({ ...x, selected: id, openCall: '' }))
 
-    // A row: "› ✓ title…   M ████████     1m 05s"
+    // A row: "› ✓ title…   M ■■■■■■■■     1m 05s"
     const miniW = W >= 48 ? 12 : 0
     const timeW = 8
     const titleW = Math.max(6, W - 2 - 2 - 2 - (miniW ? miniW + 1 : 0) - timeW - 1)

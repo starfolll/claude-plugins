@@ -8,8 +8,8 @@ export const SIZE_WORD: Record<Size, string> = { S: 'small', M: 'medium', L: 'la
 export const PALETTE = ['#6FA8FF', '#4FC1B0', '#B48CFF', '#F07AB0', '#E5C07B', '#7FD17F']
 export const MAIN_COLOR = 'claude'
 export const GREY = 'inactive'
-export const BLOCK = '█'
-export const SKIPPED_BLOCK = '░'
+export const BLOCK = '■'
+export const SKIPPED_BLOCK = '□'
 /** Seconds one size unit takes before any subtask has finished. */
 export const DEFAULT_UNIT_MS = 60_000
 export const PAST_LIMIT = 5
