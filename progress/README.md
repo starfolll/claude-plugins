@@ -14,8 +14,10 @@ Claude works.
 - Color says who did the work: Claude in the theme's accent, each subagent in
   its own color. A subtask shared by subagents splits into a stripe for each;
   a subagent that planned its own steps shows them inside its stripe.
-- Fill says how far along it is: solid is done, dim is running, grey is
-  pending, red is failed, hollow (□) is skipped.
+- Fill says how far along it is: solid is done; a running subtask fills
+  from the left over dark grey, the same grey as pending; a subagent's
+  running stripe is dimmed in its color; red is failed; a dotted grid (⠶)
+  is skipped.
 - ` ◆ ` marks the end of each milestone.
 
 Click any segment (or press ctrl+x tab, then the arrow keys and Enter) to open
