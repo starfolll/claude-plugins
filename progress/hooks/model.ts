@@ -516,19 +516,141 @@ export function layoutBar(plan: Plan, width: number, now: number): BarItem[] {
   const mode = modes.find((m) => width - inner * m.gap - miles * m.mark.length >= subs.length) ?? modes[3]!
   const room = Math.max(subs.length, width - inner * mode.gap - miles * mode.mark.length)
   const cells = split(room, subs.map((s) => UNITS[s.size]))
-  const dim = !!plan.finishedAt
   const items: BarItem[] = []
   let k = 0
   for (const m of plan.milestones) {
     m.subtasks.forEach((s, i) => {
       if (i > 0 && mode.gap) items.push({ kind: 'sep', text: ' '.repeat(mode.gap) })
-      const pieces = subtaskPieces(plan, s, cells[k]!, now).map((p) => (dim ? { ...p, dim: true } : p))
-      items.push({ kind: 'seg', id: s.id, pieces })
+      // A finished plan keeps its colors: each done segment stays in the color of who did it.
+      items.push({ kind: 'seg', id: s.id, pieces: subtaskPieces(plan, s, cells[k]!, now) })
       k += 1
     })
     if (mode.mark) items.push({ kind: 'sep', text: mode.mark })
   }
   return items
+}
+
+// --- The pane ---
+
+/** Who a subtask's row is drawn for: its first subagent, else Claude; grey before it runs. */
+export function whoColor(plan: Plan, s: Subtask): string {
+  if (s.status === 'failed') return 'error'
+  if (s.status === 'pending' || s.status === 'skipped') return GREY
+  const first = s.agents[0] ? plan.agents[s.agents[0]] : undefined
+  return first ? agentColor(first) : MAIN_COLOR
+}
+
+/** A row's time: how long it ran or has run, an estimate before it starts, blank if never timed. */
+export function rowTime(plan: Plan, s: Subtask, now: number): string {
+  if (s.startedAt) return fmtDuration((s.endedAt ?? now) - s.startedAt)
+  return isTerminal(s.status) ? '' : `~${fmtDuration(UNITS[s.size] * unitMs(plan)).replace(/ \d+s$/, '')}`
+}
+
+/** The overview's empty track: where nothing ran. */
+export const TRACK = '·'
+
+const AGENT_STATUS: Record<AgentRun['status'], Status> = { running: 'running', completed: 'done', failed: 'failed', stopped: 'skipped' }
+
+/** One row of the overview's timeline: a subtask, or a subagent under it. */
+export type Lane = {
+  key: string
+  subtaskId: string
+  isAgent: boolean
+  label: string
+  status: Status
+  color: string
+  track: Piece[]
+  time: string
+}
+
+/**
+ * The cells [a, b) that `from`..`to` covers on a track of `width` cells
+ * running from `t0` to `t1`: at least one, so a short span still shows.
+ */
+export function spanCells(from: number, to: number, t0: number, t1: number, width: number): [number, number] {
+  const span = Math.max(1, t1 - t0)
+  const at = (t: number) => ((Math.min(t1, Math.max(t0, t)) - t0) / span) * width
+  const a = Math.max(0, Math.min(width - 1, Math.floor(at(from))))
+  const b = Math.max(a + 1, Math.min(width, Math.ceil(at(to))))
+  return [a, b]
+}
+
+type Span = { from: number; to: number; color: string; dim?: boolean }
+
+function trackPieces(width: number, t0: number, t1: number, span?: Span): Piece[] {
+  if (width <= 0) return []
+  if (!span) return [{ text: TRACK.repeat(width), color: PENDING_COLOR }]
+  const [a, b] = spanCells(span.from, span.to, t0, t1, width)
+  const out: Piece[] = []
+  if (a > 0) out.push({ text: TRACK.repeat(a), color: PENDING_COLOR })
+  out.push({ text: BLOCK.repeat(b - a), color: span.color, ...(span.dim ? { dim: true } : {}) })
+  if (b < width) out.push({ text: TRACK.repeat(width - b), color: PENDING_COLOR })
+  return out
+}
+
+/** Where a subtask sits in time: from its start to its end, or to now while it runs. */
+function subtaskSpan(s: Subtask, t1: number, color: string): Span | undefined {
+  if (s.status === 'pending') return undefined
+  if (s.startedAt) return { from: s.startedAt, to: s.endedAt ?? t1, color }
+  // Ended without being marked running: one faint cell where it ended.
+  if (s.endedAt && (s.status === 'done' || s.status === 'failed')) return { from: s.endedAt, to: s.endedAt, color, dim: true }
+  return undefined
+}
+
+/**
+ * The overview's timeline: a lane per subtask, and one per subagent under the
+ * subtask it worked on, each a track of `width` cells across the plan's time,
+ * from its start to its end or to now.
+ */
+export function layoutTimeline(plan: Plan, width: number, now: number): { start: number; end: number; lanes: Lane[] } {
+  const t0 = plan.startedAt
+  const t1 = Math.max(t0 + 1, plan.finishedAt ?? now)
+  const lanes: Lane[] = []
+  for (const s of allSubtasks(plan)) {
+    const color = whoColor(plan, s)
+    lanes.push({
+      key: `lane-${s.id}`,
+      subtaskId: s.id,
+      isAgent: false,
+      label: `${s.id} ${s.title}`,
+      status: s.status,
+      color,
+      track: trackPieces(width, t0, t1, subtaskSpan(s, t1, color)),
+      time: rowTime(plan, s, now),
+    })
+    for (const id of s.agents) {
+      const a = plan.agents[id]
+      if (!a) continue
+      const c = a.status === 'failed' ? 'error' : a.status === 'stopped' ? GREY : agentColor(a)
+      const end = a.endedAt ?? t1
+      lanes.push({
+        key: `lane-agent-${a.id}`,
+        subtaskId: s.id,
+        isAgent: true,
+        // Under its subtask's lane, the id it was sent with ("2.1 Review") says nothing more.
+        label: a.name.replace(/^\s*[[(]?\d+\.\d+[\])]?[\s:.-]+(?=\S)/, '') || a.name,
+        status: AGENT_STATUS[a.status],
+        color: c,
+        track: trackPieces(width, t0, t1, { from: a.startedAt, to: end, color: c }),
+        time: fmtDuration(end - a.startedAt),
+      })
+    }
+  }
+  return { start: t0, end: t1, lanes }
+}
+
+export type FiledCall = { call: Call; subtaskId: string }
+
+/** Every tool call of a plan with the subtask it is filed under, newest first. */
+export function planCalls(all: Calls, planId: string): FiledCall[] {
+  const prefix = `${planId}/`
+  const out: { f: FiledCall; i: number }[] = []
+  for (const [key, list] of Object.entries(all)) {
+    if (!key.startsWith(prefix)) continue
+    for (const call of list) out.push({ f: { call, subtaskId: key.slice(prefix.length) }, i: out.length })
+  }
+  // Calls stored before `at` was kept sort after the timed ones, in filing order.
+  return out.sort((x, y) => (y.f.call.at ?? 0) - (x.f.call.at ?? 0) || y.i - x.i).map((x) => x.f)
 }
 
 export function glyphOf(status: Status): string {

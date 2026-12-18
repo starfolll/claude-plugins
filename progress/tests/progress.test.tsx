@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { AgentInfo, On, ToolCallInput } from 'claude-code'
 
-import { PALETTE, applyUpdates, buildPlan, hostFor, layoutBar, rekeyCalls, replan, timeLeft, unitMs } from '../hooks/model'
+import { GREY, MAIN_COLOR, PALETTE, SKIPPED_BLOCK, TRACK, applyUpdates, buildPlan, hostFor, layoutBar, layoutTimeline, planCalls, rekeyCalls, replan, timeLeft, unitMs } from '../hooks/model'
 import type { Plan } from '../types'
 
 const TOOL = 'mcp__progress__progress'
@@ -131,25 +131,41 @@ test('pressing a segment opens the pane at that subtask, with its tool calls', a
   }
 })
 
-test('clicking the segment the pane shows closes it; another segment switches it', async ($, on) => {
+test('the bar hides while the pane is open and comes back when it closes', async ($, on) => {
   mock.clock(on, { now: 1_000_000 })
   const { shown } = engine(on)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await run($, PLAN)
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  await band.press({ key: 'seg-1.1' })
-  expect(shown.has('progress')).toBe(true)
   await band.press({ key: 'seg-1.2' })
   expect(shown.has('progress')).toBe(true)
-  await band.press({ key: 'seg-1.2' })
-  expect(shown.has('progress')).toBe(false)
-  // Closed by the person's own mark: the next click opens it again.
-  await band.press({ key: 'seg-1.2' })
-  expect(shown.has('progress')).toBe(true)
-  shown.delete('progress')
-  await band.press({ key: 'seg-1.2' })
-  expect(shown.has('progress')).toBe(true)
+  expect(await band.find({ key: 'seg-1.1' })).toBeUndefined()
+  let pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ key: 'row-1.2' })).toBeDefined()
+  await pane.unmount()
   await band.unmount()
+  // Closed by its mark (a test cannot raise the engine's close, so the pane just
+  // goes): the next drawing asks the engine, shows the bar, and a click reopens.
+  shown.delete('progress')
+  const again = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await again.find({ key: 'seg-1.1' })).toBeDefined()
+  await again.press({ key: 'seg-1.1' })
+  expect(shown.has('progress')).toBe(true)
+  expect(await again.find({ key: 'seg-1.1' })).toBeUndefined()
+  await again.unmount()
+  // /progress opens the overview and hides the bar; /progress clear brings a new plan's bar back.
+  await $.command.run({ command: 'progress', args: '' } as never)
+  pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ key: 'lane-1.1' })).toBeDefined()
+  await pane.unmount()
+  const hidden = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await hidden.find({ key: 'seg-1.1' })).toBeUndefined()
+  await hidden.unmount()
+  await $.command.run({ command: 'progress', args: 'clear' } as never)
+  await run($, PLAN)
+  const fresh = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await fresh.find({ key: 'seg-1.1' })).toBeDefined()
+  await fresh.unmount()
 })
 
 test('a subagent is filed under the running subtask in its own color, with its report', async ($, on) => {
@@ -347,4 +363,104 @@ test('repeated titles are matched one to one when a plan is re-sent', () => {
   if (typeof swapped === 'string') throw new Error(swapped)
   expect(swapped.plan.milestones.map((m) => `${m.title}:${m.subtasks[0]!.status}`)).toEqual(['Ship:pending', 'Build:done'])
   expect(swapped.moved).toEqual({ '1.1': '2.1', '2.1': '1.1' })
+})
+
+test('the overview draws a timeline lane per subtask and subagent, and the latest calls from all of them', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const { opened } = engine(on, [{ id: 'a1', description: '1.2 Find the race', type: 'Explore' }])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await run($, PLAN)
+  await run($, { action: 'update', updates: [{ id: '1.1', status: 'running' }] })
+  await $.tool.call({ tool: 'Bash', command: 'npx jest checkout', tool_use_id: 'early' })
+  await clock.advance(30_000)
+  await run($, { action: 'update', updates: [{ id: '1.1', status: 'done' }, { id: '1.2', status: 'running' }] })
+  await $.agent.spawn({ tool_use_id: 'sp', prompt: 'go', description: '1.2 Find the race', subagentType: 'Explore', parentModel: 'opus', background: false, fork: false, provider: { plugin: 'engine', tier: 'builtin' } } as never)
+  await clock.advance(10_000)
+  await $.tool.call({ tool: 'Read', file_path: '/repo/tests/checkout.test.ts', tool_use_id: 'late', agentId: 'a1' })
+
+  await $.command.run({ command: 'progress', args: '' } as never)
+  expect(opened).toContain('progress')
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const pane = await $.ui.mount({ ...PANE, surface })
+    // Every subtask at once, the subagent under the one it works on.
+    for (const key of ['lane-1.1', 'lane-1.2', 'lane-agent-a1', 'lane-2.1']) expect(await pane.find({ key })).toBeDefined()
+    expect((await pane.find({ key: 'lane-1.1' }))?.text).toContain('30s')
+    // The subagent's lane drops the subtask id it sits under.
+    expect((await pane.find({ key: 'lane-agent-a1' }))?.text).toMatch(/^\s*▸ Find the race/)
+    // Calls from both subtasks, newest first, each with its subtask id.
+    const feed = (await pane.findAll({ type: 'Button' })).filter((b) => b.key?.startsWith('feed-'))
+    expect(feed.map((b) => b.key)).toEqual(['feed-late', 'feed-early'])
+    expect(feed[0]!.text).toContain('1.2')
+    expect(await pane.find({ key: 'row-1.1' })).toBeUndefined()
+    await pane.unmount()
+  }
+
+  // A call in the feed opens its subtask's details with that call open.
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: 'feed-early' })
+  expect(await pane.find({ key: 'row-1.1' })).toBeDefined()
+  expect(await pane.find({ key: 'call-early' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'second line' })).toBeDefined()
+  expect(await pane.find({ key: 'lane-1.1' })).toBeUndefined()
+  // The tabs switch back and forth.
+  await pane.press({ key: 'tab-overview' })
+  expect(await pane.find({ key: 'lane-2.1' })).toBeDefined()
+  await pane.press({ key: 'lane-1.2' })
+  expect(await pane.find({ type: 'Text', text: /Find the race/ })).toBeDefined()
+  expect(await pane.find({ key: 'call-late' })).toBeDefined()
+  await pane.unmount()
+})
+
+test('the timeline places each run along the plan\'s time', () => {
+  const T = 1_000_000
+  const plan = buildPlan(PLAN, T, null) as Plan
+  let p = applyUpdates(plan, [{ id: '1.1', status: 'running' }], T).plan
+  p = applyUpdates(p, [{ id: '1.1', status: 'done' }, { id: '1.2', status: 'running' }], T + 50_000).plan
+  p.agents.a1 = { id: 'a1', name: 'Explore', type: 'Explore', colorIndex: 0, status: 'completed', subtaskId: '1.2', startedAt: T + 60_000, endedAt: T + 80_000 }
+  p.milestones[0]!.subtasks[1]!.agents = ['a1']
+  const tl = layoutTimeline(p, 10, T + 100_000)
+  const lane = (key: string) => tl.lanes.find((l) => l.key === key)!
+  const cells = (key: string) => lane(key).track.map((x) => x.text).join('')
+  expect(tl.lanes.map((l) => l.key)).toEqual(['lane-1.1', 'lane-1.2', 'lane-agent-a1', 'lane-2.1'])
+  for (const l of tl.lanes) expect(l.track.reduce((n, x) => n + x.text.length, 0)).toBe(10)
+  // The first half, the second half to now, the subagent's 60–80s, nothing yet.
+  expect(cells('lane-1.1')).toBe('■■■■■' + TRACK.repeat(5))
+  expect(cells('lane-1.2')).toBe(TRACK.repeat(5) + '■■■■■')
+  expect(cells('lane-agent-a1')).toBe(TRACK.repeat(6) + '■■' + TRACK.repeat(2))
+  expect(cells('lane-2.1')).toBe(TRACK.repeat(10))
+  expect(lane('lane-1.1').track[0]!.color).toBe(MAIN_COLOR)
+  expect(lane('lane-agent-a1').track[1]!.color).toBe(PALETTE[0])
+  expect(lane('lane-1.2').track[1]!.color).toBe(PALETTE[0])
+  expect(lane('lane-1.1').time).toBe('50s')
+  expect(lane('lane-agent-a1').time).toBe('20s')
+
+  // Calls of other plans stay out; untimed ones sort after timed ones.
+  const c = (id: string, at?: number) => ({ id, tool: 'Bash', arg: '', res: '', out: [], by: 'main', ...(at ? { at } : {}) })
+  const all = { 'p/1.1': [c('old'), c('a', 10)], 'p/1.2': [c('b', 20)], 'q/1.1': [c('x', 99)] }
+  expect(planCalls(all, 'p').map((f) => `${f.subtaskId}:${f.call.id}`)).toEqual(['1.2:b', '1.1:a', '1.1:old'])
+})
+
+test('done stays in the color of who did it, also once the plan is finished', () => {
+  const plan = buildPlan(PLAN, 1_000, null) as Plan
+  const running = applyUpdates(plan, [{ id: '1.1', status: 'running' }], 1_000).plan
+  const one = applyUpdates(running, [{ id: '1.1', status: 'done' }], 31_000).plan
+  const seg = (items: ReturnType<typeof layoutBar>, id: string) => items.find((it) => it.kind === 'seg' && it.id === id)
+  const colors = (items: ReturnType<typeof layoutBar>, id: string) => {
+    const s = seg(items, id)
+    return s?.kind === 'seg' ? [...new Set(s.pieces.map((p) => p.color))] : []
+  }
+  expect(colors(layoutBar(one, 40, 31_000), '1.1')).toEqual([MAIN_COLOR])
+  // Finished: Claude's work stays orange, a subagent's in its color, not dimmed; skipped keeps its dots.
+  one.agents.a1 = { id: 'a1', name: 'Fix', type: 'general-purpose', colorIndex: 0, status: 'completed', subtaskId: '2.1', startedAt: 32_000, endedAt: 60_000 }
+  one.milestones[1]!.subtasks[0]!.agents = ['a1']
+  const over = applyUpdates(one, [{ id: '1.2', status: 'skipped' }, { id: '2.1', status: 'done' }], 61_000).plan
+  expect(over.finishedAt).toBe(61_000)
+  const bar = layoutBar(over, 40, 61_000)
+  expect(colors(bar, '1.1')).toEqual([MAIN_COLOR])
+  expect(colors(bar, '2.1')).toEqual([PALETTE[0]])
+  const done = seg(bar, '2.1')
+  expect(done?.kind === 'seg' && done.pieces.every((p) => !p.dim && /^■+$/.test(p.text))).toBe(true)
+  const skipped = seg(bar, '1.2')
+  expect(skipped?.kind === 'seg' && skipped.pieces[0]!.color === GREY && skipped.pieces[0]!.text.startsWith(SKIPPED_BLOCK)).toBe(true)
 })

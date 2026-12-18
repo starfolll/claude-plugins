@@ -55,12 +55,18 @@ export type Call = {
   by: string
   isError?: boolean
   isRunning?: boolean
+  /** When it started. Absent on calls stored before the overview's feed. */
+  at?: number
 }
 
 /** Tool calls by `<planId>/<subtaskId>`. */
 export type Calls = Record<string, Call[]>
 
-export type View = { selected: string; openCall: string; isPaneOpen: boolean }
+/** The pane's tabs: every subtask's execution at once, or one subtask's details. */
+export type Tab = 'overview' | 'subtask'
+
+/** `tab` absent reads as `subtask`, the pane's only view before the overview. */
+export type View = { selected: string; openCall: string; isPaneOpen: boolean; tab?: Tab }
 
 declare module 'claude-code' {
   interface PluginState {

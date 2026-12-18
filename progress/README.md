@@ -23,17 +23,42 @@ Claude works.
 Click any segment (or press ctrl+x tab, then the arrow keys and Enter) to open
 the side pane at that subtask: its description, status and timing, the
 subagents on it with their reports, and every tool call made under it (click a
-call for its output). Clicking the segment the pane already shows closes it.
-`/progress` opens the pane too; `/progress clear` hides the bar and ends the
-plan.
+call for its output). While the pane is open the bar steps aside, since the
+pane shows the same plan in full; it comes back when you close the pane.
+`/progress` opens the pane on its overview; `/progress clear` hides the bar and
+ends the plan.
+
+The pane has two tabs. **Subtasks** is the plan's tree with one subtask's
+details. **Overview** shows every subtask's execution at once:
+
+```
+Timeline             16:02                   now
+✓ 1.1 Read the code  ■■■■■■·····················  1m 00s
+✓ 1.2 Plan the pane  ······■■■■■■■■■············  1m 30s
+▸ 2.1 Overview tab   ···············■■■■■■■■■■■■  2m 00s
+  ✓ Review the model ···············■■■■■■■■■···  1m 30s
+○ 3.1 Tests          ···························     ~1m
+Tool calls · 4
+■ 2.1  Bash   claude plugin test .           12 passed
+■ 1.2  Read   hooks/model.ts                 542 lines
+```
+
+- A timeline with a lane for each subtask, and one under it for each subagent
+  that worked on it. Each lane is placed across the plan's time, from its
+  start to its end, or to now while it runs. Lanes that overlap ran in
+  parallel.
+- The latest tool calls from every subtask, newest first, each with the
+  subtask it was filed under.
+
+Click a lane or a call to open that subtask's details, with the call open.
 
 A subagent is filed under the subtask it was sent for: Claude starts its
 description with the subtask id ("2.1 Review the model"), so parallel
 subagents on different subtasks each land on their own.
 
 A plan carries over your follow-up messages and comes back with `--resume`. A
-finished plan stays dimmed until the next one starts; the pane lists earlier
-plans.
+finished plan's bar stays, in full color, until the next one starts; the
+pane lists earlier plans.
 
 ## Development
 

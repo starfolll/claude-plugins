@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentRun, Board, Calls, Plan, Subtask, View } from '../types'
+import type { AgentRun, Board, Calls, Plan, Subtask, Tab, View } from '../types'
 import {
   GREY,
   MAIN_COLOR,
@@ -25,17 +25,20 @@ import {
   fmtDuration,
   glyphOf,
   hostFor,
-  isTerminal,
   layoutBar,
+  layoutTimeline,
   nextHint,
+  planCalls,
   planText,
   rekeyCalls,
   replan,
   resultOf,
   retire,
+  rowTime,
   statsLine,
   subtaskPieces,
   unitMs,
+  whoColor,
 } from './model'
 import type { UpdateInput } from './model'
 
@@ -150,25 +153,21 @@ async function attachAgent($: $, agentId: string, now: number): Promise<AgentRun
   return saved.current?.agents[agentId]
 }
 
-async function openPane($: $, selected?: string): Promise<void> {
-  await update($, view, (v) => ({ ...v, isPaneOpen: true, ...(selected ? { selected, openCall: '' } : {}) }))
-  await $.ui.open({ id: PANE, title: 'Progress' })
+/** How many of the latest tool calls the overview lists. */
+const FEED_LIMIT = 10
+
+const tabOf = (v: View): Tab => v.tab ?? 'subtask'
+
+async function openPane($: $, tab: Tab, selected?: string): Promise<void> {
+  await update($, view, (v) => ({ ...v, tab, ...(selected ? { selected, openCall: '' } : {}) }))
+  const r = await $.ui.open({ id: PANE, title: 'Progress' })
+  // Marked open only once the pane is up, so the bar's redraw finds it showing and steps aside.
+  await update($, view, (v) => ({ ...v, isPaneOpen: r.isPlaced }))
 }
 
-/**
- * A segment's click: opens the pane at that subtask, or closes it when it is
- * already showing that subtask. Whether the pane shows is asked of the engine,
- * so a pane the person closed by its own mark still reopens on the next click.
- */
-async function toggleAt($: $, id: string): Promise<void> {
-  const v = await read($, view)
-  const isShown = (await $.ui.panes()).some((p) => p.id === PANE && p.isShown)
-  if (isShown && v.selected === id) {
-    await update($, view, (x) => ({ ...x, isPaneOpen: false }))
-    await $.ui.close({ id: PANE })
-    return
-  }
-  await openPane($, id)
+/** Whether the pane is open and in front: the engine is asked, so a stale flag never hides the bar for good. */
+async function isPaneShown($: $): Promise<boolean> {
+  return (await $.ui.panes()).some((p) => p.id === PANE && p.isShown)
 }
 
 /** Clears the bar: the current plan ends and joins the earlier ones. */
@@ -273,7 +272,7 @@ export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'progress',
-      description: 'Open the progress pane; "/progress clear" hides the bar',
+      description: 'Open the progress pane on its overview; "/progress clear" hides the bar',
       argumentHint: '[clear]',
     })
     await $.tool.register({
@@ -337,7 +336,7 @@ export const register: Register = (on) => {
     const key = `${plan.id}/${subtaskId}`
     const id = e.tool_use_id ?? `${tool}-${now}`
     await update($, calls, (c) =>
-      addCall(c, key, { id, tool, arg: argOf(e as unknown as Record<string, unknown>), res: 'running…', out: [], by, isRunning: true }),
+      addCall(c, key, { id, tool, arg: argOf(e as unknown as Record<string, unknown>), res: 'running…', out: [], by, isRunning: true, at: now }),
     )
     const r = await next(e)
     await update($, calls, (c) => endCall(c, key, id, resultOf(tool, r as { deny?: string; text?: string; isError?: true })))
@@ -374,6 +373,7 @@ export const register: Register = (on) => {
     if (e.args.trim() === 'clear') {
       const now = await $.clock.now()
       await saveBoard($, (bd) => putAway(bd, now))
+      await update($, view, (v) => ({ ...v, isPaneOpen: false }))
       await $.ui.close({ id: PANE })
       return { text: 'Progress bar cleared.' }
     }
@@ -381,18 +381,21 @@ export const register: Register = (on) => {
     const plan = b.current ?? b.past[0]
     if (!plan) return { text: 'No plan yet. Claude makes one for work with about 3 or more steps.' }
     const v = await read($, view)
-    await openPane($, v.selected && findSubtask(plan, v.selected) ? v.selected : defaultSelection(plan))
+    await openPane($, 'overview', v.selected && findSubtask(plan, v.selected) ? v.selected : defaultSelection(plan))
     return { text: 'Progress pane opened.' }
   })
 
-  // The band: the bar alone.
+  // The band: the bar alone, hidden while the pane shows the plan in full.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     const b = await read($, board)
     const plan = b.current
     if (!plan) return next(e)
+    // Read before the pane check, so the tick (every 2s while work runs) also
+    // redraws a hidden bar and brings it back if the pane went away unheard.
     await read($, tick)
     const v = await read($, view)
+    if (v.isPaneOpen && (await isPaneShown($))) return next(e)
     const now = await $.clock.now()
     const { Box, Text, Button } = $.ui.resolve(e)
     const items = layoutBar(plan, Math.max(8, e.props.bodyColumns - 1), now)
@@ -401,11 +404,10 @@ export const register: Register = (on) => {
         {items.map((it) => {
           if (it.kind === 'sep') return <Text color={GREY}>{it.text}</Text>
           const s = findSubtask(plan, it.id)
-          const isSelected = v.isPaneOpen && v.selected === it.id
           return (
-            <Button key={`seg-${it.id}`} plain label={`${it.id} ${s?.title ?? ''}: ${s?.status ?? ''}`} onPress={() => toggleAt($, it.id)}>
+            <Button key={`seg-${it.id}`} plain label={`${it.id} ${s?.title ?? ''}: ${s?.status ?? ''}`} onPress={() => openPane($, 'subtask', it.id)}>
               {it.pieces.map((p) => (
-                <Text color={p.color} dimColor={p.dim} underline={isSelected}>
+                <Text color={p.color} dimColor={p.dim}>
                   {p.text}
                 </Text>
               ))}
@@ -429,7 +431,75 @@ export const register: Register = (on) => {
     const W = Math.max(30, e.props.bodyColumns)
     const agents = Object.values(plan.agents)
     const sel = findSubtask(plan, v.selected) ?? findSubtask(plan, defaultSelection(plan))
+    const tab = tabOf(v)
     const pick = (id: string) => update($, view, (x) => ({ ...x, selected: id, openCall: '' }))
+    /** Shows one subtask's details, with one of its tool calls open. */
+    const showSubtask = (id: string, openCall = '') => update($, view, (x) => ({ ...x, tab: 'subtask' as const, selected: id, openCall }))
+    const whoOf = (by: string) => (by === 'main' ? MAIN_COLOR : plan.agents[by] ? agentColor(plan.agents[by]!) : GREY)
+
+    const tabButton = (t: Tab, label: string) => (
+      <Button key={`tab-${t}`} plain label={label} onPress={() => update($, view, (x) => ({ ...x, tab: t }))}>
+        <Text bold={tab === t} underline={tab === t} dimColor={tab !== t}>
+          {label}
+        </Text>
+      </Button>
+    )
+
+    // The overview: every subtask's execution at once. A timeline lane per
+    // subtask and subagent across the plan's time, then the latest tool calls
+    // from all of them. A click on either opens that subtask's details.
+    const overview = () => {
+      const timeW = 7
+      const avail = W - 2 - 1 - 1 - timeW
+      const labelW = Math.min(26, Math.max(8, Math.round(avail * 0.4)))
+      const trackW = Math.max(4, avail - labelW)
+      const tl = layoutTimeline(plan, trackW, now)
+      const from = fmtClock(tl.start)
+      const to = plan.finishedAt ? fmtClock(tl.end) : 'now'
+      const axis = trackW >= from.length + to.length + 1 ? from + to.padStart(trackW - from.length) : fit(from, trackW)
+      const feed = planCalls(allCalls, plan.id)
+      const resW = Math.min(16, Math.max(6, Math.floor(W / 5)))
+      const argW = Math.max(6, W - 2 - 5 - 7 - 1 - resW)
+      return (
+        <Box flexDirection="column" gap={1}>
+          <Box flexDirection="column" mono>
+            <Text>
+              <Text bold>{fit('Timeline', 2 + labelW)}</Text>
+              <Text dimColor> {axis}</Text>
+            </Text>
+            {tl.lanes.map((l) => (
+              <Button key={l.key} plain label={`${l.label}: ${l.status}`} onPress={() => showSubtask(l.subtaskId)}>
+                {l.isAgent ? <Text>{'  '}</Text> : null}
+                <Text color={l.color}>{glyphOf(l.status)} </Text>
+                <Text dimColor={l.status === 'pending' || l.status === 'skipped'}>{fit(l.label, l.isAgent ? labelW - 2 : labelW)} </Text>
+                {l.track.map((p) => (
+                  <Text color={p.color} dimColor={p.dim}>
+                    {p.text}
+                  </Text>
+                ))}
+                <Text dimColor> {l.time.padStart(timeW)}</Text>
+              </Button>
+            ))}
+          </Box>
+          <Box flexDirection="column">
+            <Text dimColor>
+              {feed.length === 0 ? 'No tool calls yet' : feed.length > FEED_LIMIT ? `Latest tool calls · ${FEED_LIMIT} of ${feed.length}` : `Tool calls · ${feed.length}`}
+            </Text>
+            {feed.slice(0, FEED_LIMIT).map(({ call: c, subtaskId }) => (
+              <Button key={`feed-${c.id}`} plain label={`${subtaskId} ${c.tool} ${c.arg}`} onPress={() => showSubtask(subtaskId, c.id)}>
+                <Text color={whoOf(c.by)}>■ </Text>
+                <Text dimColor>{fit(subtaskId, 4)} </Text>
+                <Text bold>{fit(c.tool, 6)} </Text>
+                <Text>{fit(c.arg, argW)} </Text>
+                <Text color={c.isError ? 'error' : undefined} dimColor={!c.isError}>
+                  {fit(c.res, resW)}
+                </Text>
+              </Button>
+            ))}
+          </Box>
+        </Box>
+      )
+    }
 
     // A row: "› ✓ title…   M ■■■■■■■■     1m 05s"
     const miniW = W >= 48 ? 12 : 0
@@ -437,12 +507,8 @@ export const register: Register = (on) => {
     const titleW = Math.max(6, W - 2 - 2 - 2 - (miniW ? miniW + 1 : 0) - timeW - 1)
     const row = (s: Subtask) => {
       const isSel = sel?.id === s.id
-      const color = s.status === 'failed' ? 'error' : s.status === 'pending' || s.status === 'skipped' ? GREY : s.agents[0] && plan.agents[s.agents[0]] ? agentColor(plan.agents[s.agents[0]]!) : MAIN_COLOR
-      const time = s.startedAt
-        ? fmtDuration((s.endedAt ?? now) - s.startedAt)
-        : isTerminal(s.status)
-          ? ''
-          : `~${fmtDuration(UNITS[s.size] * unitMs(plan)).replace(/ \d+s$/, '')}`
+      const color = whoColor(plan, s)
+      const time = rowTime(plan, s, now)
       const mini = miniW ? subtaskPieces(plan, s, UNITS[s.size] * 4, now) : []
       const pad = miniW ? miniW - UNITS[s.size] * 4 : 0
       return (
@@ -511,7 +577,7 @@ export const register: Register = (on) => {
             <Text dimColor>{list.length ? `Tool calls · ${list.length}` : 'No tool calls yet'}</Text>
             {list.map((c) => {
               const isOpen = v.openCall === c.id
-              const who = c.by === 'main' ? MAIN_COLOR : plan.agents[c.by] ? agentColor(plan.agents[c.by]!) : GREY
+              const who = whoOf(c.by)
               const resW = Math.min(18, Math.max(6, Math.floor(W / 4)))
               const argW = Math.max(6, W - 2 - 2 - 7 - resW - 2)
               return (
@@ -571,21 +637,28 @@ export const register: Register = (on) => {
             </Box>
           ) : null}
         </Box>
+        <Box flexDirection="row" columnGap={2} marginBottom={1}>
+          {tabButton('overview', 'Overview')}
+          {tabButton('subtask', 'Subtasks')}
+        </Box>
         <Box flexDirection="column" overflowY="scroll">
-          {plan.milestones.map((m) => {
-            const n = m.subtasks.filter((s) => s.status === 'done').length
-            const state = n === m.subtasks.length ? 'done' : m.subtasks.some((s) => s.status !== 'pending') ? `${n} of ${m.subtasks.length}` : ''
-            return (
-              <Box flexDirection="column">
-                <Text>
-                  <Text color={GREY}>◆ </Text>
-                  <Text bold>{fit(`${m.id} ${m.title}`, W - 2 - state.length - 1)}</Text> <Text dimColor>{state}</Text>
-                </Text>
-                {m.subtasks.map(row)}
-              </Box>
-            )
-          })}
-          {sel ? details(sel) : null}
+          {tab === 'overview' ? overview() : null}
+          {tab === 'subtask'
+            ? plan.milestones.map((m) => {
+                const n = m.subtasks.filter((s) => s.status === 'done').length
+                const state = n === m.subtasks.length ? 'done' : m.subtasks.some((s) => s.status !== 'pending') ? `${n} of ${m.subtasks.length}` : ''
+                return (
+                  <Box flexDirection="column">
+                    <Text>
+                      <Text color={GREY}>◆ </Text>
+                      <Text bold>{fit(`${m.id} ${m.title}`, W - 2 - state.length - 1)}</Text> <Text dimColor>{state}</Text>
+                    </Text>
+                    {m.subtasks.map(row)}
+                  </Box>
+                )
+              })
+            : null}
+          {tab === 'subtask' && sel ? details(sel) : null}
           {past.length > 0 ? (
             <Box flexDirection="column" marginTop={1}>
               <Text dimColor>{'─'.repeat(W)}</Text>
