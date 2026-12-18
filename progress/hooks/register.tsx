@@ -398,7 +398,7 @@ export const register: Register = (on) => {
     if (v.isPaneOpen && (await isPaneShown($))) return next(e)
     const now = await $.clock.now()
     const { Box, Text, Button } = $.ui.resolve(e)
-    const items = layoutBar(plan, Math.max(8, e.props.bodyColumns - 1), now)
+    const items = layoutBar(plan, Math.max(1, e.props.bodyColumns - 1), now)
     return (
       <Box flexDirection="row">
         {items.map((it) => {

@@ -501,10 +501,12 @@ export function subtaskPieces(plan: Plan, s: Subtask, width: number, now: number
 /**
  * The bar across `width` cells: a segment per subtask sized by S/M/L, a blank
  * cell between subtasks and ` ◆ ` after each milestone. Short of room it drops
- * the spaces around ◆, then the blank cells.
+ * the spaces around ◆, then the blank cells; with fewer cells than subtasks,
+ * it samples the plan (sampleBar).
  */
 export function layoutBar(plan: Plan, width: number, now: number): BarItem[] {
   const subs = allSubtasks(plan)
+  if (width < subs.length) return sampleBar(plan, subs, width, now)
   const miles = plan.milestones.length
   const inner = subs.length - miles
   const modes = [
@@ -528,6 +530,59 @@ export function layoutBar(plan: Plan, width: number, now: number): BarItem[] {
     if (mode.mark) items.push({ kind: 'sep', text: mode.mark })
   }
   return items
+}
+
+/** How a sampled cell ranks a subtask's status: a failure first, then work running, then the rest. */
+const CELL_RANK: Record<Status, number> = { failed: 2, running: 1, done: 0, skipped: 0, pending: 0 }
+
+/**
+ * The bar when not every subtask can have a cell. Each cell covers an equal
+ * share of the plan's S/M/L units and shows the status covering most of it, so
+ * the done cells follow the done units. Then every failed, then running,
+ * subtask still without a cell takes the one it covers most, so neither is
+ * ever hidden. A subtask's cells run together as one segment.
+ */
+function sampleBar(plan: Plan, subs: Subtask[], width: number, now: number): BarItem[] {
+  if (width <= 0 || subs.length === 0) return []
+  const total = subs.reduce((n, s) => n + UNITS[s.size], 0)
+  const spans: { s: Subtask; a: number; b: number }[] = []
+  for (const s of subs) {
+    const a = spans.length ? spans[spans.length - 1]!.b : 0
+    spans.push({ s, a, b: a + UNITS[s.size] })
+  }
+  // What each cell covers: subtask and units, in plan order.
+  const cells = Array.from({ length: width }, (_, i) => {
+    const a = (i * total) / width
+    const b = ((i + 1) * total) / width
+    return spans.map((sp) => ({ s: sp.s, u: Math.min(b, sp.b) - Math.max(a, sp.a) })).filter((o) => o.u > 1e-9)
+  })
+  const most = (list: { s: Subtask; u: number }[]) => list.reduce((x, y) => (y.u > x.u ? y : x)).s
+  const shows = cells.map((over) => {
+    const by = new Map<Status, number>()
+    for (const o of over) by.set(o.s.status, (by.get(o.s.status) ?? 0) + o.u)
+    // A tie goes to the status met first, earlier in the plan.
+    const top = [...by].reduce((x, y) => (y[1] > x[1] ? y : x))[0]
+    return most(over.filter((o) => o.s.status === top))
+  })
+  for (const status of ['failed', 'running'] as const) {
+    for (const s of subs) {
+      if (s.status !== status || shows.includes(s)) continue
+      // Only a cell showing something of lower rank is taken. Such a cell sits at
+      // the end of its subtask's run, since s covers part of it.
+      const at = cells
+        .map((over, i) => ({ i, u: over.find((o) => o.s === s)?.u ?? 0 }))
+        .filter((c) => c.u > 0 && CELL_RANK[shows[c.i]!.status] < CELL_RANK[status])
+        .sort((x, y) => y.u - x.u)[0]
+      if (at) shows[at.i] = s
+    }
+  }
+  const runs: { s: Subtask; cells: number }[] = []
+  for (const s of shows) {
+    const last = runs[runs.length - 1]
+    if (last && last.s === s) last.cells += 1
+    else runs.push({ s, cells: 1 })
+  }
+  return runs.map(({ s, cells: n }) => ({ kind: 'seg', id: s.id, pieces: subtaskPieces(plan, s, n, now) }))
 }
 
 // --- The pane ---

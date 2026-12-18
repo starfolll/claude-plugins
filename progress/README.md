@@ -10,7 +10,10 @@ Claude works.
 ■■■■ ■■■■■■■■■ ◆ ■■■■■■■■■■■■ ■■■■■■■■ ■■■■■■■■ ◆ ■■■■■■■■ ■■■■ ◆
 ```
 
-- A segment's width follows its size (S : M : L = 1 : 2 : 3).
+- A segment's width follows its size (S : M : L = 1 : 2 : 3). With more
+  subtasks than columns, each cell covers an equal share of the plan and
+  shows what most of that share is doing; running and failed subtasks always
+  keep a cell.
 - Color says who did the work: Claude in the theme's accent, each subagent in
   its own color. A subtask shared by subagents splits into a stripe for each;
   a subagent that planned its own steps shows them inside its stripe.

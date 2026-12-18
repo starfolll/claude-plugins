@@ -106,6 +106,30 @@ test('no plan, no band', async ($, on) => {
   await ui.unmount()
 })
 
+test('a narrow bar fills its columns exactly, and a sampled segment still opens its subtask', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  const { shown } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const subtasks = Array.from({ length: 12 }, (_, i) => ({ title: `step ${i + 1}`, size: 'S' }))
+  await run($, { action: 'plan', title: 'Many steps', milestones: [{ title: 'All', subtasks }] })
+  // 19 cells fit all 12 with ◆ and no gaps; 5 cells sample the plan.
+  for (const [cols, segments] of [[20, 12], [6, 5]] as const) {
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, bodyColumns: cols } })
+    const cells = (await band.findAll({ type: 'Text' })).reduce((n, t) => n + t.text.length, 0)
+    expect(cells).toBe(cols - 1)
+    expect((await band.findAll({ type: 'Button' })).length).toBe(segments)
+    await band.unmount()
+  }
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, bodyColumns: 6 } })
+  const key = (await band.findAll({ type: 'Button' }))[2]!.key!
+  await band.press({ key })
+  expect(shown.has('progress')).toBe(true)
+  await band.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: `${key.slice('seg-'.length)} · S small · pending` })).toBeDefined()
+  await pane.unmount()
+})
+
 test('pressing a segment opens the pane at that subtask, with its tool calls', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   const { opened } = engine(on)
@@ -201,6 +225,23 @@ test('bad input is refused with the reason', async ($, on) => {
   expect(bad).toEqual({ deny: 'a plan needs at least one milestone' })
 })
 
+test('updates the plan cannot apply are refused, and the rest still go through', async ($, on) => {
+  mock.clock(on)
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await run($, PLAN)
+  expect(await run($, { action: 'update', updates: [{ id: '9.9', status: 'done' }] })).toEqual({ deny: 'no subtask 9.9' })
+  expect(await run($, { action: 'update', updates: [{ id: '1.1', status: 'finished' }] })).toEqual({
+    deny: '1.1: status must be one of pending, running, done, failed, skipped',
+  })
+  expect(await run($, { action: 'update', updates: [] })).toEqual({ deny: 'update needs updates: [{ id, status }]' })
+  expect(await run($, { action: 'add', milestone: '7', subtasks: [{ title: 'x', size: 'S' }] })).toEqual({ deny: 'no milestone 7' })
+  expect(await run($, { action: 'restart' })).toEqual({ deny: 'action must be plan, update, add or finish' })
+  // None of those changed the plan: 1.1 is still pending, so it can start now.
+  const mixed = (await run($, { action: 'update', updates: [{ id: '1.1', status: 'running' }, { id: '9.9', status: 'done' }] })) as { result?: string }
+  expect(mixed.result).toBe('Updated 1.1 running. Not applied: no subtask 9.9.')
+})
+
 test('the bar fits its width: S, M, L take 1:2:3, and narrow drops the spaces first', () => {
   const plan = buildPlan(PLAN, 0, null) as Plan
   const width = (items: ReturnType<typeof layoutBar>) =>
@@ -213,6 +254,60 @@ test('the bar fits its width: S, M, L take 1:2:3, and narrow drops the spaces fi
   const narrow = layoutBar(plan, 7, 0)
   expect(width(narrow)).toBe(7)
   expect(narrow.some((it) => it.kind === 'sep' && it.text === ' ◆ ')).toBe(false)
+})
+
+test('with fewer cells than subtasks the bar samples the plan and keeps its width', () => {
+  const many = { title: 'x', milestones: [{ title: 'm', subtasks: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map((title, i) => ({ title, size: i === 7 ? 'L' : 'S' })) }] }
+  const plan = applyUpdates(buildPlan(many, 1_000, null) as Plan, [{ id: '1.1', status: 'done' }, { id: '1.2', status: 'done' }], 1_000).plan
+  for (const w of [1, 3, 5, 7]) {
+    const items = layoutBar(plan, w, 1_000)
+    expect(items.every((it) => it.kind === 'seg')).toBe(true)
+    expect(items.reduce((n, it) => n + (it.kind === 'seg' ? it.pieces.reduce((m, p) => m + p.text.length, 0) : 0), 0)).toBe(w)
+    // In plan order, each subtask once.
+    const ids = items.map((it) => (it.kind === 'seg' ? it.id : ''))
+    expect(new Set(ids).size).toBe(ids.length)
+    expect([...ids].sort((a, b) => Number(a.split('.')[1]) - Number(b.split('.')[1]))).toEqual(ids)
+  }
+  // 10 units in 5 cells of 2: the done 1.1–1.2, then 1.3–1.4, 1.5–1.6, 1.7 with half of 1.8, the rest of 1.8.
+  const five = layoutBar(plan, 5, 1_000)
+  expect(five.map((it) => (it.kind === 'seg' ? `${it.id}×${it.pieces.reduce((m, p) => m + p.text.length, 0)}` : ''))).toEqual(['1.1×1', '1.3×1', '1.5×1', '1.7×1', '1.8×1'])
+  expect(five[0]!.kind === 'seg' && five[0]!.pieces[0]!.color).toBe(MAIN_COLOR)
+  expect(layoutBar(plan, 0, 1_000)).toEqual([])
+})
+
+test('a sampled bar never hides running or failed work, and its done cells follow the done units', () => {
+  const twelve = { title: 'x', milestones: [{ title: 'm', subtasks: Array.from({ length: 12 }, (_, i) => ({ title: `s${i + 1}`, size: 'S' })) }] }
+  const plan = buildPlan(twelve, 1_000, null) as Plan
+  const shown = (items: ReturnType<typeof layoutBar>) => items.map((it) => (it.kind === 'seg' ? it.id : ''))
+  // 1.3 sits between two cells' shares and is outweighed in both; it still gets one.
+  let p = applyUpdates(plan, [{ id: '1.1', status: 'done' }, { id: '1.2', status: 'done' }, { id: '1.3', status: 'running' }], 1_000).plan
+  expect(shown(layoutBar(p, 5, 1_000))).toEqual(['1.1', '1.3', '1.6', '1.9', '1.11'])
+  p = applyUpdates(p, [{ id: '1.3', status: 'failed' }], 2_000).plan
+  const failed = layoutBar(p, 5, 2_000).find((it) => it.kind === 'seg' && it.id === '1.3')
+  expect(failed?.kind === 'seg' && failed.pieces.map((x) => x.color)).toEqual(['error'])
+  // Finishing in order: done cells = done units scaled to the width, rounded.
+  for (let k = 0; k <= 12; k++) {
+    const done = applyUpdates(plan, Array.from({ length: k }, (_, i) => ({ id: `1.${i + 1}`, status: 'done' })), 1_000).plan
+    const cells = layoutBar(done, 5, 1_000).reduce((n, it) => {
+      if (it.kind !== 'seg' || done.milestones[0]!.subtasks.find((x) => x.id === it.id)!.status !== 'done') return n
+      return n + it.pieces.reduce((m, x) => m + x.text.length, 0)
+    }, 0)
+    expect(cells).toBe(Math.round((k * 5) / 12))
+  }
+  // Any mix of sizes and statuses, any width: each subtask at most once, in order, and the width exactly.
+  let seed = 7
+  const rand = (n: number) => (seed = (seed * 1103515245 + 12345) % 2 ** 31) % n
+  const statuses = ['pending', 'running', 'done', 'failed', 'skipped'] as const
+  for (let round = 0; round < 300; round++) {
+    const n = 2 + rand(20)
+    const mixed = buildPlan({ title: 'x', milestones: [{ title: 'm', subtasks: Array.from({ length: n }, (_, i) => ({ title: `s${i}`, size: 'SML'[rand(3)] })) }] }, 1_000, null) as Plan
+    const q = applyUpdates(mixed, mixed.milestones[0]!.subtasks.map((x) => ({ id: x.id, status: statuses[rand(5)] })), 1_000).plan
+    const w = 1 + rand(n - 1)
+    const items = layoutBar(q, w, 1_000)
+    const ids = shown(items).map((id) => Number(id.split('.')[1]))
+    expect(ids).toEqual([...new Set(ids)].sort((x, y) => x - y))
+    expect(items.reduce((m, it) => m + (it.kind === 'seg' ? it.pieces.reduce((k2, x) => k2 + x.text.length, 0) : 0), 0)).toBe(w)
+  }
 })
 
 test('re-sending a plan with the same titles keeps their progress', () => {
