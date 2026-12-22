@@ -1,6 +1,6 @@
 # claude-plugins
 
-My Claude Code plugins. This folder is a local plugin marketplace, `andrii-plugins`: Claude Code
+My Claude Code plugins. This folder is a local plugin marketplace, `starfolll-plugins`: Claude Code
 reads each plugin straight from here, so an edit takes effect after
 `/reload-plugins` in a running session.
 
@@ -22,5 +22,5 @@ changes only when the plugin is updated after a push.
 
 ```sh
 claude plugin marketplace add ~/Code/claude-plugins
-claude plugin install progress@andrii-plugins
+claude plugin install progress@starfolll-plugins
 ```

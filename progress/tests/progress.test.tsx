@@ -2,8 +2,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { AgentInfo, On, ToolCallInput } from 'claude-code'
 
-import { CLEAR, EMPTY, MARK, MIN_FILL, tint } from '../hooks/desktop'
-import { GREY, MAIN_COLOR, PALETTE, SKIPPED_BLOCK, TRACK, applyUpdates, buildPlan, hostFor, layoutBar, layoutTimeline, planCalls, rekeyCalls, replan, slugOf, timeLeft, unitMs } from '../hooks/model'
+import { BAND_TOP, CLEAR, EMPTY, MARK, MIN_FILL, tint } from '../hooks/desktop'
+import { GREY, MAIN_COLOR, PALETTE, ONE_ROW_FROM, SKIPPED_BLOCK, TRACK, applyUpdates, buildPlan, hostFor, layoutBar, layoutTimeline, planCalls, rekeyCalls, replan, laneLabelColumns, slugOf, timeLeft, unitMs } from '../hooks/model'
 import type { Plan } from '../types'
 
 const TOOL = 'mcp__progress__progress'
@@ -479,21 +479,35 @@ test('the overview draws a timeline lane per subtask and subagent, and the lates
   expect(opened).toContain('progress')
 
   for (const surface of ['terminal', 'desktop'] as const) {
-    const pane = await $.ui.mount({ ...PANE, surface })
+    let pane = await $.ui.mount({ ...PANE, surface })
     // Every subtask at once, the subagent under the one it works on.
     for (const key of ['lane-1.1', 'lane-1.2', 'lane-agent-a1', 'lane-2.1']) expect(await pane.find({ key })).toBeDefined()
     expect((await pane.find({ key: 'lane-1.1' }))?.text).toContain('30s')
-    // A lane is two lines, to fit a narrow pane: its name and time, then its run across the pane's width.
+    // The lanes stand under their milestones' headings, the ones the subtasks tab has, in the plan's order.
+    const said = (await pane.findAll({ type: 'Text' })).map((x) => x.text).join('\n')
+    let from = 0
+    for (const s of ['1 Reproduce', '1.1 Run it 20 times', '1.2 Find the race', '2 Fix', '2.1 Await the mock']) {
+      // Each is found after the one before it (the legend over the tabs names the subagent too).
+      from = said.indexOf(s, from)
+      expect(from).toBeGreaterThanOrEqual(0)
+      from += s.length
+    }
+    // A narrow pane has a lane on two lines: its name and time, then its track wrapped under them, the pane wide.
+    const narrow = ONE_ROW_FROM - 1
+    await pane.unmount()
+    pane = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: narrow }, surface })
     if (surface === 'terminal') {
       const lane = (await pane.find({ key: 'lane-1.1' }))!.text
       expect(lane).toMatch(/^✓ 1\.1 Run it 20 times\s+30s$/)
-      expect(lane.length).toBe(PANE.props.bodyColumns)
+      expect(lane.length).toBe(narrow)
       const runs = (await pane.findAll({ type: 'Text' })).map((x) => x.text).filter((x) => new RegExp(`^  [■${TRACK}]+$`).test(x))
       expect(runs.length).toBe(4)
-      for (const r of runs) expect(r.length).toBe(PANE.props.bodyColumns)
+      for (const r of runs) expect(r.length).toBe(narrow)
       expect(runs[0]).toMatch(new RegExp(`^  ■+${TRACK}+$`))
     } else {
-      expect(fillsIn(await pane.find({ key: 'lane-1.1' })).map((f) => f.color)).toContain(MAIN_COLOR)
+      const card = (await pane.find({ key: 'lane-1.1' }))!
+      expect(fillsIn(card).map((f) => f.color)).toContain(MAIN_COLOR)
+      expect(nameColumns(card)).toEqual([])
     }
     // The subagent's lane drops the subtask id it sits under.
     expect((await pane.find({ key: 'lane-agent-a1' }))?.text).toMatch(/^\s*▸ Find the race/)
@@ -503,6 +517,35 @@ test('the overview draws a timeline lane per subtask and subagent, and the lates
     expect(feed[0]!.text).toContain('1.2')
     expect(await pane.find({ key: 'row-1.1' })).toBeUndefined()
     await pane.unmount()
+    // A pane with the room has a lane on one row: its name, its track, its time.
+    const wide = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 80 }, surface })
+    if (surface === 'terminal') {
+      const lane = (await wide.find({ key: 'lane-1.1' }))!.text
+      expect(lane).toMatch(new RegExp(`^✓ 1\\.1 Run it 20 times\\s+■+${TRACK}+\\s+30s$`))
+      expect(lane.length).toBe(80)
+      // The names' column is as wide as the longest name needs (this one's, after its glyph), and the track starts a cell after it.
+      expect(lane.search(new RegExp(`[■${TRACK}]{4}`))).toBe(2 + '1.1 Run it 20 times'.length + 1)
+      // Every lane's track starts in the same column, the subagent's too, and no track stands on a line of its own.
+      const starts = ['lane-1.1', 'lane-1.2', 'lane-agent-a1', 'lane-2.1'].map(async (key) => (await wide.find({ key }))!.text.search(new RegExp(`[■${TRACK}]{4}`)))
+      expect(new Set(await Promise.all(starts)).size).toBe(1)
+      expect((await wide.findAll({ type: 'Text' })).map((x) => x.text).filter((x) => new RegExp(`^  [■${TRACK}]+$`).test(x)).length).toBe(0)
+    } else {
+      expect(fillsIn(await wide.find({ key: 'lane-1.1' })).map((f) => f.color)).toContain(MAIN_COLOR)
+      // The name's column has the same width in each of the four lanes.
+      const columns = (await Promise.all(['lane-1.1', 'lane-1.2', 'lane-agent-a1', 'lane-2.1'].map((key) => wide.find({ key })))).map((n) => nameColumns(n)[0])
+      expect(columns[0]).toBeGreaterThan(6)
+      expect(new Set(columns).size).toBe(1)
+    }
+    await wide.unmount()
+    // The narrowest pane that still has a lane on one row.
+    const least = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: ONE_ROW_FROM }, surface })
+    if (surface === 'terminal') {
+      expect((await least.find({ key: 'lane-1.1' }))!.text).toMatch(new RegExp(`^✓ 1\\.1 .*… ■+${TRACK}+\\s+30s$`))
+      expect((await least.find({ key: 'lane-1.1' }))!.text.length).toBe(ONE_ROW_FROM)
+    } else {
+      expect(nameColumns(await least.find({ key: 'lane-1.1' }))).toEqual([Math.floor(ONE_ROW_FROM * 0.45)])
+    }
+    await least.unmount()
   }
 
   // A call in the feed opens its subtask's details with that call open.
@@ -587,6 +630,19 @@ function fillsIn(node: unknown): { width: string; color: string }[] {
   return out
 }
 
+/** The widths, in columns, of the fixed columns a drawn lane holds for its name: none when its track is wrapped under the name. */
+function nameColumns(node: unknown): number[] {
+  const out: number[] = []
+  const walk = (n: unknown) => {
+    if (!n || typeof n !== 'object') return
+    const { type, props, children } = n as { type?: string; props?: { width?: unknown; flexShrink?: number; justifyContent?: string }; children?: unknown[] }
+    if (type === 'Box' && typeof props?.width === 'number' && props.flexShrink === 0 && props.justifyContent === undefined) out.push(props.width)
+    for (const c of children ?? []) walk(c)
+  }
+  walk(node)
+  return out
+}
+
 /** The Boxes a drawn node holds that the pointer restyles, in order: each one's width, and its color at rest and under the pointer. */
 function hoversIn(node: unknown): { width: string; from: string | undefined; to: string }[] {
   const out: { width: string; from: string | undefined; to: string }[] = []
@@ -600,7 +656,7 @@ function hoversIn(node: unknown): { width: string; from: string | undefined; to:
   return out
 }
 
-test('the desktop app draws the bar alone, as thin lines sized in percent with a mark after each milestone', async ($, on) => {
+test('the desktop app draws the bar alone, as thin lines sized in percent with a mark between milestones', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   const { shown } = engine(on, [{ id: 'a1', description: '1.2 Find the race', type: 'Explore' }])
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
@@ -608,8 +664,8 @@ test('the desktop app draws the bar alone, as thin lines sized in percent with a
   await run($, { action: 'update', updates: [{ id: '1.1', status: 'running' }] })
 
   let band = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  // Nothing but the bar: its only text is the mark that ends each of the two milestones.
-  expect((await band.findAll({ type: 'Text' })).map((x) => x.text)).toEqual([MARK, MARK])
+  // Nothing but the bar: its only text is the mark between the two milestones, with none after the last.
+  expect((await band.findAll({ type: 'Text' })).map((x) => x.text)).toEqual([MARK])
   expect((await band.findAll({ type: 'Button' })).map((x) => x.key)).toEqual(['seg-1.1', 'seg-1.2', 'seg-2.1'])
   // Just started: the fill is small but there, the rest Claude's color let through.
   expect(fillsIn(await band.find({ key: 'seg-1.1' }))).toEqual([
@@ -618,10 +674,14 @@ test('the desktop app draws the bar alone, as thin lines sized in percent with a
   ])
   expect(fillsIn(await band.find({ key: 'seg-2.1' }))).toEqual([{ width: '100%', color: EMPTY }])
   // The app lights a button in a shape with round corners. Each line's column cuts its button square,
-  // and one frame around the lines cuts the bar's two ends round; the last mark stands outside it.
+  // and one frame around the lines cuts the bar's two ends round.
   const boxes = await band.findAll({ type: 'Box' })
   expect(boxes.filter((x) => x.props.overflow === 'hidden').length).toBe(1 + 3)
   expect(boxes.filter((x) => x.props.borderStyle !== undefined).map((x) => x.props.borderColor)).toEqual([CLEAR])
+  // The band's bar is out of the flow, so its row takes no height, and stands up in the room the app keeps over the row.
+  expect(boxes.filter((x) => x.props.position === 'absolute').map((x) => [x.props.borderStyle, x.props.top, x.props.left, x.props.right])).toEqual([['single', BAND_TOP, 0, 0]])
+  expect(boxes[0]!.props.position).toBe('relative')
+  expect(boxes[1]!.props.position).toBe('absolute')
   // No color is ever `transparent`: the app does not read that name.
   expect(JSON.stringify(boxes)).not.toContain('transparent')
   // Under the pointer a line lifts: the row above takes its colors, its own row
@@ -891,4 +951,17 @@ test('/progress takes a word: where the pane opens, the plan as text or as a fil
   expect(await say('last')).toBe('No earlier plans.')
   expect(await say('forget')).toBe('No earlier plans to forget.')
   await pane.unmount()
+})
+
+test('the names of lanes on one row take the longest name\'s columns, within bounds', () => {
+  const lane = (label: string, isAgent = false) => ({ key: label, subtaskId: '1.1', isAgent, label, status: 'done' as const, color: 'x', track: [], time: '' })
+  // The glyph and its space, then the name; a subagent's is indented by two more.
+  expect(laneLabelColumns([lane('1.1 Read'), lane('1.2 Read the model')], 120)).toBe(2 + 18)
+  expect(laneLabelColumns([lane('1.1 Read'), lane('Explore it', true)], 120)).toBe(2 + 2 + 10)
+  // A proportional font needs less than a column a character.
+  expect(laneLabelColumns([lane('1.2 Read the model')], 120, 0.5)).toBe(2 + 9)
+  // At most 30, and no more than 45% of the pane; never under 6.
+  expect(laneLabelColumns([lane('x'.repeat(80))], 120)).toBe(30)
+  expect(laneLabelColumns([lane('x'.repeat(80))], 40)).toBe(18)
+  expect(laneLabelColumns([], 120)).toBe(6)
 })

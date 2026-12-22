@@ -48,14 +48,17 @@ details. **Overview** shows every subtask's execution at once:
 
 ```
 Timeline                          16:02 – now
+◆ 1 Explore                              done
 ✓ 1.1 Read the code                    1m 00s
   ■■■■■■■■■■································
 ✓ 1.2 Plan the pane                    1m 30s
   ··········■■■■■■■■■■■■■■■·················
+◆ 2 Build                              0 of 1
 ▸ 2.1 Overview tab                     2m 00s
   ·························■■■■■■■■■■■■■■■■■
   ✓ Review the model                   1m 30s
   ·························■■■■■■■■■■■■■····
+◆ 3 Verify
 ○ 3.1 Tests                               ~1m
   ··········································
 Tool calls · 4
@@ -64,9 +67,11 @@ Tool calls · 4
 ```
 
 - A timeline with a lane for each subtask, and one under it for each subagent
-  that worked on it. A lane is two lines, so it fits a narrow pane: its name
+  that worked on it, under the same milestone headings the Subtasks tab has. A lane is two lines, so it fits a narrow pane: its name
   and time, then its run placed across the plan's time, from its start to its
-  end, or to now while it runs. Lanes that overlap ran in parallel.
+  end, or to now while it runs. Lanes that overlap ran in parallel. In a pane
+  36 columns wide or more a lane is one row instead: its name, its track,
+  its time, the names in a column as wide as the longest of them.
 - The latest tool calls from every subtask, newest first, each with the
   subtask it was filed under.
 
@@ -90,7 +95,7 @@ drawing of its own; the terminal's is unchanged, and VS Code and the mobile
 apps draw the terminal's.
 
 - Above the prompt there is only the bar: a row of thin lines, one per subtask
-  sized by S, M or L, with a small diamond after each milestone, all on one
+  sized by S, M or L, with a small diamond between milestones, all on one
   middle. A running subtask fills from the left over its own color let
   through; a subagent still running is let through whole, and one that planned
   its own steps shows each of them; a skipped subtask is a dashed line. Under

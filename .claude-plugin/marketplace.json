@@ -1,6 +1,6 @@
 {
-  "name": "andrii-plugins",
-  "owner": { "name": "Andrii" },
+  "name": "starfolll-plugins",
+  "owner": { "name": "starfolll" },
   "plugins": [
     {
       "name": "progress",

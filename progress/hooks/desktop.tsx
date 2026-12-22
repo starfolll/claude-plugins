@@ -1,6 +1,6 @@
 // The desktop app's drawing. It lays out in pixels and a proportional font, so
 // nothing here counts columns. The bar is a row of thin lines, one per subtask,
-// sized in percent, with a mark after each milestone; the pane is the app's
+// sized in percent, with a mark between milestones; the pane is the app's
 // own type and spacing, the selected subtask's details under the list.
 //
 // How the app measures, which the numbers below rely on: a width is in
@@ -11,7 +11,7 @@
 // corners as wide as a `round` border's.
 import type { Elements, RenderElement } from 'claude-code'
 
-import type { AgentRun, Call, Plan, Subtask, Tab } from '../types'
+import type { AgentRun, Call, Milestone, Plan, Subtask, Tab } from '../types'
 import { FEED_LIMIT, NO_PLAN, shownPlan, tabOf } from './draw'
 import type { BarData, Els, PaneActions, PaneData } from './draw'
 import {
@@ -30,7 +30,10 @@ import {
   fmtClock,
   fmtDuration,
   glyphOf,
+  isOneRow,
+  laneLabelColumns,
   layoutTimeline,
+  milestoneState,
   planCalls,
   ranFor,
   rowTime,
@@ -40,7 +43,7 @@ import {
   timingText,
   whoColor,
 } from './model'
-import type { Piece } from './model'
+import type { Lane, Piece } from './model'
 
 /** What the desktop drawing uses: the shared three, and the app's own code block. */
 type DesktopEls = Els & Pick<Elements['desktop'], 'Code'>
@@ -72,10 +75,35 @@ const HIT_UNDER = 0.6
 const BLEED = 2
 /** Room at each end of a line inside its button. The buttons touch, so two lines stand twice this apart. */
 const INSET = 0.5
-/** The mark that ends a milestone: a small diamond. */
+/**
+ * The band's own measures. The app keeps 14px over a band's content and 14px
+ * under the lowest thing drawn in it, wherever that is placed: margins, a
+ * height of nothing and a place out of the flow were each tried, and the room
+ * under the bar stayed. So the band can only lose room over the bar, and what
+ * can stand in its middle is the line, not the line's button.
+ *
+ * The bar is placed out of the flow, 8px up into the room over its row
+ * (`BAND_TOP`, in lines). A line's button there has its room over the line
+ * (`BAND_HIT`, in half-lines) and none under the underline, which puts the
+ * bar's lower edge 3px under the line. Measured in the app, that leaves 19px
+ * under the line (the app's room there comes to 16px), and 8px up leaves the
+ * same 19px over it: a band 42px tall, in place of 49px, the line in its
+ * middle. Each pixel the bar goes further up comes off the room over the
+ * line alone.
+ */
+export const BAND_TOP = -0.4
+const BAND_HIT = 0.8
+const BAND_HIT_UNDER = 0
+/** The band's mark: a Box as tall as a line's button, in lines, and how far down the mark stands in it, in half-lines, to meet the lines. */
+const BAND_MARK_HEIGHT = 0.9
+const BAND_MARK_DOWN = 0.55
+/** The mark between two milestones: a small diamond. */
 export const MARK = '⬥'
 /** A row's time column, in characters. */
 const TIME_WIDTH = 7
+/** In a lane on one row: how much of a column (the width of a 0) a character of a name takes on average, with some to spare, and the time's column. */
+const CHAR = 0.9
+const LANE_TIME = 6
 /** The least a running subtask's fill takes, in percent: one that has only just started still shows as started. */
 export const MIN_FILL = 8
 
@@ -154,11 +182,11 @@ function strip({ Box }: Els, fills: Fill[], height: number, rule = 0): RenderEle
  *
  * It is drawn BLEED wider than it shows on each side: see `bar`.
  */
-function liftLine({ Box }: Els, id: string, fills: Fill[], isUp: boolean): RenderElement {
+function liftLine({ Box }: Els, id: string, fills: Fill[], isUp: boolean, room: { over: number; under: number } = { over: HIT, under: HIT_UNDER }): RenderElement {
   const upper = (f: Fill) => (f.color === undefined ? {} : isUp ? { backgroundColor: f.color } : { hover: { backgroundColor: f.color } })
   const middle = (f: Fill) => (f.color === undefined || isUp ? {} : { backgroundColor: f.color, hover: { backgroundColor: CLEAR } })
   return (
-    <Box key={`lift-${id}`} flexDirection="column" width="100%" minWidth={1} paddingX={BLEED + INSET} paddingTop={HIT} paddingBottom={HIT_UNDER}>
+    <Box key={`lift-${id}`} flexDirection="column" width="100%" minWidth={1} paddingX={BLEED + INSET} paddingTop={room.over} paddingBottom={room.under}>
       {[upper, middle].map((paint) => (
         <Box flexDirection="row" width="100%" height={LINE}>
           {fills.map((f) => (
@@ -181,20 +209,28 @@ function liftLine({ Box }: Els, id: string, fills: Fill[], isUp: boolean): Rende
  * The app lights a button under the pointer in a shape with round corners. A
  * line's button is drawn wider than its column, which cuts it off, so what
  * shows of that shape is a square; the lines sit in one frame with round
- * corners, which cuts the first and the last one's outer end round. The mark
- * after the last milestone stands outside the frame for that.
+ * corners, which cuts the first and the last one's outer end round. A mark
+ * stands between two milestones, and none after the last.
  */
-function bar(els: Els, plan: Plan, now: number, o: { onPress?: (id: string) => Promise<unknown>; selected?: string }): RenderElement {
+function bar(els: Els, plan: Plan, now: number, o: { onPress?: (id: string) => Promise<unknown>; selected?: string; isBand?: boolean }): RenderElement {
   const { Box, Text, Button } = els
   const widths = split(100, plan.milestones.map((m) => m.subtasks.reduce((n, s) => n + UNITS[s.size], 0)))
   const press = o.onPress
-  const mark = () => (
-    <Box flexDirection="row" justifyContent="center" alignItems="center" flexShrink={0} width={2}>
-      <Text size="caption" color={GREY}>
-        {MARK}
-      </Text>
-    </Box>
-  )
+  const mark = () =>
+    o.isBand ? (
+      <Box flexDirection="column" alignItems="center" alignSelf="flex-start" flexShrink={0} width={2} height={BAND_MARK_HEIGHT} paddingTop={BAND_MARK_DOWN}>
+        <Text size="caption" color={GREY}>
+          {MARK}
+        </Text>
+      </Box>
+    ) : (
+      <Box flexDirection="row" justifyContent="center" alignItems="center" flexShrink={0} width={2}>
+        <Text size="caption" color={GREY}>
+          {MARK}
+        </Text>
+      </Box>
+    )
+  const room = o.isBand ? { over: BAND_HIT, under: BAND_HIT_UNDER } : undefined
   const groups = plan.milestones.map((m, i) => {
     const inner = split(100, m.subtasks.map((s) => UNITS[s.size]))
     return (
@@ -212,7 +248,7 @@ function bar(els: Els, plan: Plan, now: number, o: { onPress?: (id: string) => P
             <Box flexDirection="column" width={`${inner[j]}%`} overflow="hidden">
               <Box flexDirection="column" marginX={-BLEED}>
                 <Button key={`seg-${s.id}`} plain label={`${s.id} ${s.title}: ${s.status}`} onPress={() => press(s.id)}>
-                  {liftLine(els, s.id, fills, o.selected === s.id)}
+                  {liftLine(els, s.id, fills, o.selected === s.id, room)}
                 </Button>
               </Box>
             </Box>
@@ -224,23 +260,25 @@ function bar(els: Els, plan: Plan, now: number, o: { onPress?: (id: string) => P
   if (!press) {
     return (
       <Box flexDirection="row" alignItems="center" width="100%">
-        {groups.flatMap((g) => [g, mark()])}
+        {groups.flatMap((g, i) => (i === 0 ? [g] : [mark(), g]))}
       </Box>
     )
   }
   return (
-    <Box flexDirection="row" alignItems="center" width="100%">
-      <Box flexDirection="row" alignItems="center" flexGrow={1} flexShrink={1} minWidth={1} padding={0} borderStyle="single" borderColor={CLEAR} overflow="hidden">
-        {groups.flatMap((g, i) => (i === 0 ? [g] : [mark(), g]))}
-      </Box>
-      {mark()}
+    <Box flexDirection="row" alignItems="center" padding={0} borderStyle="single" borderColor={CLEAR} overflow="hidden" {...(o.isBand ? { position: 'absolute' as const, top: BAND_TOP, left: 0, right: 0 } : { width: '100%' })}>
+      {groups.flatMap((g, i) => (i === 0 ? [g] : [mark(), g]))}
     </Box>
   )
 }
 
 /** The band: the bar alone. A line opens the pane at its subtask. */
 export function desktopBar(els: Els, d: BarData): RenderElement {
-  return bar(els, d.plan, d.now, { onPress: d.open })
+  const { Box } = els
+  return (
+    <Box flexDirection="column" width="100%" position="relative">
+      {bar(els, d.plan, d.now, { onPress: d.open, isBand: true })}
+    </Box>
+  )
 }
 
 /** What the plan is doing now, in one line: the running subtask, else the next one, else how it ended. */
@@ -255,7 +293,7 @@ function headline(plan: Plan): { glyph: string; color: string; title: string } {
 }
 
 /** The pane: the plan's header and bar, then the overview, or the subtasks with the selected one's details under them. */
-export function desktopPane(els: DesktopEls, d: PaneData & { placement: string }, act: PaneActions): RenderElement {
+export function desktopPane(els: DesktopEls, d: PaneData & { placement: string; columns: number }, act: PaneActions): RenderElement {
   const { Box, Text, Button, Code } = els
   const { board: b, view: v, calls: allCalls, now } = d
   // Minimized: the current plan, and what reads at a glance, since clicks may not reach it.
@@ -341,40 +379,82 @@ export function desktopPane(els: DesktopEls, d: PaneData & { placement: string }
     </Box>
   )
 
-  // The overview: a lane per subtask and subagent, then the latest tool calls
-  // from all of them. A lane is two lines, so it fits a narrow pane: what it is
-  // and how long it took, then its run across the plan's time, the pane wide.
-  // A click on either opens that subtask.
+  /** A milestone's heading, the same on both tabs: its id and title, and how it stands. */
+  const milestoneHead = (m: Milestone) => (
+    <Box flexDirection="row" justifyContent="space-between" alignItems="center" paddingX={1} paddingBottom={0.2}>
+      {heading(`${m.id} ${m.title}`)}
+      {meta(milestoneState(m))}
+    </Box>
+  )
+
+  // The overview: under each milestone's heading, a lane per subtask and
+  // subagent; then the latest tool calls from all of them. A lane is two
+  // lines, so it fits a narrow pane: what it is and how long it took, then its
+  // run across the plan's time, the pane wide. A click on either opens that subtask.
   const overview = () => {
+    // A track is laid out in percent of the room it has.
     const tl = layoutTimeline(plan, 100, now)
+    const oneRow = isOneRow(d.columns)
+    const labelW = laneLabelColumns(tl.lanes, d.columns, CHAR)
     const feed = planCalls(allCalls, plan.id)
+    const name = (l: Lane) => (
+      <Text size={l.isAgent ? 'footnote' : 'body'} dimColor={isQuiet(l.status)} wrap="truncate-end">
+        <Text color={l.color}>{glyphOf(l.status)} </Text>
+        {l.label}
+      </Text>
+    )
+    const time = (l: Lane) => (
+      <Text dimColor size="footnote" tabular>
+        {l.time}
+      </Text>
+    )
+    // Where the pane has the room a lane is one row: its name in a column of its own width, so
+    // every track starts and ends at the same place, then the track, then the time.
+    // In a narrow pane the track wraps to a row of its own beneath the name, the pane wide.
+    const lane = (l: Lane) => (
+      <Button key={l.key} plain label={`${l.label}: ${l.status}`} onPress={() => act.showSubtask(l.subtaskId)}>
+        {oneRow ? (
+          <Box flexDirection="row" alignItems="center" columnGap={1.5} width="100%" paddingX={1} paddingY={0.25}>
+            <Box flexShrink={0} width={labelW} paddingLeft={l.isAgent ? 2 : 0}>
+              <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                {name(l)}
+              </Box>
+            </Box>
+            <Box flexGrow={1} flexShrink={1} minWidth={0}>
+              {strip(els, trackOf(l.track), LINE, RULE)}
+            </Box>
+            <Box flexDirection="row" justifyContent="flex-end" flexShrink={0} width={LANE_TIME}>
+              {time(l)}
+            </Box>
+          </Box>
+        ) : (
+          <Box flexDirection="column" rowGap={0.3} width="100%" paddingX={1} paddingTop={0.3} paddingBottom={0.5}>
+            <Box flexDirection="row" alignItems="center" columnGap={2} paddingLeft={l.isAgent ? 2 : 0}>
+              <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                {name(l)}
+              </Box>
+              <Box flexShrink={0}>{time(l)}</Box>
+            </Box>
+            {strip(els, trackOf(l.track), LINE, RULE)}
+          </Box>
+        )}
+      </Button>
+    )
     return (
       <Box flexDirection="column" rowGap={1.2}>
-        <Box flexDirection="column" rowGap={0.2}>
-          <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={2} paddingX={1} paddingBottom={0.2}>
-            {heading('Timeline')}
+        <Box flexDirection="column" rowGap={0.8}>
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap={2} paddingX={1}>
+            {meta('Timeline')}
             {meta(`${fmtClock(tl.start)} – ${plan.finishedAt ? fmtClock(tl.end) : 'now'}`)}
           </Box>
-          {tl.lanes.map((l) => (
-            <Button key={l.key} plain label={`${l.label}: ${l.status}`} onPress={() => act.showSubtask(l.subtaskId)}>
-              <Box flexDirection="column" rowGap={0.3} width="100%" paddingX={1} paddingTop={0.3} paddingBottom={0.5}>
-                <Box flexDirection="row" alignItems="center" columnGap={2} paddingLeft={l.isAgent ? 2 : 0}>
-                  <Box flexGrow={1} flexShrink={1} minWidth={0}>
-                    <Text size={l.isAgent ? 'footnote' : 'body'} dimColor={isQuiet(l.status)} wrap="truncate-end">
-                      <Text color={l.color}>{glyphOf(l.status)} </Text>
-                      {l.label}
-                    </Text>
-                  </Box>
-                  <Box flexShrink={0}>
-                    <Text dimColor size="footnote" tabular>
-                      {l.time}
-                    </Text>
-                  </Box>
-                </Box>
-                {strip(els, trackOf(l.track), LINE, RULE)}
+          <Box flexDirection="column" rowGap={1.4}>
+            {plan.milestones.map((m) => (
+              <Box flexDirection="column" rowGap={0.2}>
+                {milestoneHead(m)}
+                {tl.lanes.filter((l) => m.subtasks.some((s) => s.id === l.subtaskId)).map(lane)}
               </Box>
-            </Button>
-          ))}
+            ))}
+          </Box>
         </Box>
         <Box flexDirection="column" rowGap={0.2}>
           <Box paddingX={1}>{heading(feed.length === 0 ? 'No tool calls yet' : feed.length > FEED_LIMIT ? `Latest tool calls · ${FEED_LIMIT} of ${feed.length}` : `Tool calls · ${feed.length}`)}</Box>
@@ -424,19 +504,12 @@ export function desktopPane(els: DesktopEls, d: PaneData & { placement: string }
 
   const subtasks = () => (
     <Box flexDirection="column" rowGap={1.4}>
-      {plan.milestones.map((m) => {
-        const n = m.subtasks.filter((s) => s.status === 'done').length
-        const state = n === m.subtasks.length ? 'done' : m.subtasks.some((s) => s.status !== 'pending') ? `${n} of ${m.subtasks.length}` : ''
-        return (
-          <Box flexDirection="column" rowGap={0.2}>
-            <Box flexDirection="row" justifyContent="space-between" alignItems="center" paddingX={1} paddingBottom={0.2}>
-              {heading(`${m.id} ${m.title}`)}
-              {meta(state)}
-            </Box>
-            {m.subtasks.map(row)}
-          </Box>
-        )
-      })}
+      {plan.milestones.map((m) => (
+        <Box flexDirection="column" rowGap={0.2}>
+          {milestoneHead(m)}
+          {m.subtasks.map(row)}
+        </Box>
+      ))}
     </Box>
   )
 

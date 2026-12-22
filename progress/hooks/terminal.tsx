@@ -1,9 +1,10 @@
 // The terminal's drawing: the bar and the pane in character cells.
 import type { RenderElement } from 'claude-code'
 
-import type { AgentRun, Subtask, Tab } from '../types'
+import type { AgentRun, Milestone, Subtask, Tab } from '../types'
 import { FEED_LIMIT, NO_PLAN, shownPlan, tabOf } from './draw'
 import type { BarData, Els, PaneActions, PaneData } from './draw'
+import type { Lane } from './model'
 import {
   GREY,
   MAIN_COLOR,
@@ -18,7 +19,10 @@ import {
   fmtDuration,
   glyphOf,
   layoutBar,
+  isOneRow,
+  laneLabelColumns,
   layoutTimeline,
+  milestoneState,
   planCalls,
   ranFor,
   rowTime,
@@ -71,6 +75,17 @@ export function terminalPane({ Box, Text, Button }: Els, d: PaneData & { columns
     </Button>
   )
 
+  /** A milestone's heading, the same on both tabs: its id and title, and how it stands. */
+  const milestoneHead = (m: Milestone) => {
+    const state = milestoneState(m)
+    return (
+      <Text>
+        <Text color={GREY}>◆ </Text>
+        <Text bold>{fit(`${m.id} ${m.title}`, W - 2 - state.length - 1)}</Text> <Text dimColor>{state}</Text>
+      </Text>
+    )
+  }
+
   // The overview: every subtask's execution at once. A timeline lane per
   // subtask and subagent, then the latest tool calls from all of them. A lane
   // is two lines, so it fits a narrow pane: what it is and how long it took,
@@ -78,35 +93,50 @@ export function terminalPane({ Box, Text, Button }: Els, d: PaneData & { columns
   // opens that subtask's details.
   const overview = () => {
     const timeW = 7
-    const trackW = Math.max(4, W - 2)
-    const labelW = Math.max(4, W - 2 - 1 - timeW)
+    // A lane's cells: its glyph, name, track and time on one row where the pane has the room;
+    // else the name and time, and the track on a row of its own beneath them.
+    const oneRow = isOneRow(W)
+    // The names' column holds the glyph too; `labelW` is what is left of it for the name.
+    const labelW = oneRow ? laneLabelColumns(layoutTimeline(plan, 1, now).lanes, W) - 2 : Math.max(4, W - 2 - 1 - timeW)
+    const trackW = oneRow ? Math.max(4, W - 2 - labelW - 1 - 1 - timeW) : Math.max(4, W - 2)
     const tl = layoutTimeline(plan, trackW, now)
     const span = `${fmtClock(tl.start)} – ${plan.finishedAt ? fmtClock(tl.end) : 'now'}`
     const feed = planCalls(allCalls, plan.id)
     const resW = Math.min(16, Math.max(6, Math.floor(W / 5)))
     const argW = Math.max(6, W - 2 - 5 - 7 - 1 - resW)
+    const track = (l: Lane) =>
+      l.track.map((p) => (
+        <Text color={p.color} dimColor={p.dim}>
+          {p.text}
+        </Text>
+      ))
+    const lane = (l: Lane) => [
+      <Button key={l.key} plain label={`${l.label}: ${l.status}`} onPress={() => showSubtask(l.subtaskId)}>
+        {l.isAgent ? <Text>{'  '}</Text> : null}
+        <Text color={l.color}>{glyphOf(l.status)} </Text>
+        <Text dimColor={l.status === 'pending' || l.status === 'skipped'}>{fit(l.label, l.isAgent ? labelW - 2 : labelW)}</Text>
+        {oneRow ? <Text> </Text> : null}
+        {oneRow ? track(l) : null}
+        <Text dimColor> {l.time.padStart(timeW)}</Text>
+      </Button>,
+      ...(oneRow
+        ? []
+        : [
+            <Text>
+              {'  '}
+              {track(l)}
+            </Text>,
+          ]),
+    ]
     return (
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="column" mono>
-          <Text>
-            <Text bold>{fit('Timeline', Math.max(8, W - span.length - 1))}</Text>
-            <Text dimColor> {span}</Text>
+          <Text dimColor>
+            {fit('Timeline', Math.max(8, W - span.length - 1))} {span}
           </Text>
-          {tl.lanes.flatMap((l) => [
-            <Button key={l.key} plain label={`${l.label}: ${l.status}`} onPress={() => showSubtask(l.subtaskId)}>
-              {l.isAgent ? <Text>{'  '}</Text> : null}
-              <Text color={l.color}>{glyphOf(l.status)} </Text>
-              <Text dimColor={l.status === 'pending' || l.status === 'skipped'}>{fit(l.label, l.isAgent ? labelW - 2 : labelW)}</Text>
-              <Text dimColor> {l.time.padStart(timeW)}</Text>
-            </Button>,
-            <Text>
-              {'  '}
-              {l.track.map((p) => (
-                <Text color={p.color} dimColor={p.dim}>
-                  {p.text}
-                </Text>
-              ))}
-            </Text>,
+          {plan.milestones.flatMap((m) => [
+            milestoneHead(m),
+            ...tl.lanes.filter((l) => m.subtasks.some((s) => s.id === l.subtaskId)).flatMap(lane),
           ])}
         </Box>
         <Box flexDirection="column">
@@ -265,19 +295,12 @@ export function terminalPane({ Box, Text, Button }: Els, d: PaneData & { columns
       <Box flexDirection="column" overflowY="scroll">
         {tab === 'overview' ? overview() : null}
         {tab === 'subtask'
-          ? plan.milestones.map((m) => {
-              const n = m.subtasks.filter((s) => s.status === 'done').length
-              const state = n === m.subtasks.length ? 'done' : m.subtasks.some((s) => s.status !== 'pending') ? `${n} of ${m.subtasks.length}` : ''
-              return (
-                <Box flexDirection="column">
-                  <Text>
-                    <Text color={GREY}>◆ </Text>
-                    <Text bold>{fit(`${m.id} ${m.title}`, W - 2 - state.length - 1)}</Text> <Text dimColor>{state}</Text>
-                  </Text>
-                  {m.subtasks.map(row)}
-                </Box>
-              )
-            })
+          ? plan.milestones.map((m) => (
+              <Box flexDirection="column">
+                {milestoneHead(m)}
+                {m.subtasks.map(row)}
+              </Box>
+            ))
           : null}
         {tab === 'subtask' && sel ? details(sel) : null}
         {past.length > 0 ? (

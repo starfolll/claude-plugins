@@ -148,6 +148,12 @@ export function rekeyCalls(all: Calls, planId: string, moved: Record<string, str
 
 export const allSubtasks = (plan: Plan): Subtask[] => plan.milestones.flatMap((m) => m.subtasks)
 
+/** How a milestone stands, for its heading: `done`, `2 of 3` once it has started, nothing before. */
+export function milestoneState(m: Milestone): string {
+  const n = m.subtasks.filter((s) => s.status === 'done').length
+  return n === m.subtasks.length ? 'done' : m.subtasks.some((s) => s.status !== 'pending') ? `${n} of ${m.subtasks.length}` : ''
+}
+
 export const findSubtask = (plan: Plan, id: string): Subtask | undefined => allSubtasks(plan).find((s) => s.id === id)
 
 /** The subtask Claude started last and has not finished. */
@@ -688,6 +694,28 @@ export function timingText(plan: Plan, s: Subtask, now: number): string {
 export const TRACK = '·'
 
 const AGENT_STATUS: Record<AgentRun['status'], Status> = { running: 'running', completed: 'done', failed: 'failed', stopped: 'skipped' }
+
+/**
+ * From this many columns a lane is one row: its name, its track, its time.
+ * Under it the track wraps to a row of its own beneath the name, the pane wide.
+ */
+export const ONE_ROW_FROM = 36
+
+/** Whether a pane this many columns wide has room for a lane on one row. */
+export const isOneRow = (columns: number): boolean => columns >= ONE_ROW_FROM
+
+/**
+ * How many columns the lanes' names take when a lane is one row: the longest
+ * name's (a subagent's is indented by two), so the tracks start right after
+ * the names and all at the same place; at most 30, and no more than 45% of
+ * the pane, which leaves the track its room and cuts a longer name short.
+ * `perChar` is how much of a column a character takes: 1 in the terminal's
+ * cells, less in a proportional font.
+ */
+export function laneLabelColumns(lanes: Lane[], columns: number, perChar = 1): number {
+  const longest = Math.max(0, ...lanes.map((l) => 2 + (l.isAgent ? 2 : 0) + Math.ceil(l.label.length * perChar)))
+  return Math.max(6, Math.min(longest, 30, Math.floor(columns * 0.45)))
+}
 
 /** One row of the overview's timeline: a subtask, or a subagent under it. */
 export type Lane = {

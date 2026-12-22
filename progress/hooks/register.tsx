@@ -475,7 +475,7 @@ export const register: Register = (on) => {
       setTab: (tab) => update($, view, (x) => ({ ...x, tab })),
       toggleCall: (id) => update($, view, (x) => ({ ...x, openCall: x.openCall === id ? '' : id })),
     }
-    if (e.surface === 'desktop') return desktopPane($.ui.resolve(e), { ...data, placement: e.props.placement }, act)
+    if (e.surface === 'desktop') return desktopPane($.ui.resolve(e), { ...data, placement: e.props.placement, columns: e.props.bodyColumns }, act)
     return terminalPane($.ui.resolve(e), { ...data, columns: e.props.bodyColumns }, act)
   })
 }
