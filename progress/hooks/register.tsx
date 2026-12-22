@@ -1,46 +1,36 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentRun, Board, Calls, Plan, Subtask, Tab, View } from '../types'
+import type { AgentRun, Board, Calls, Tab, View } from '../types'
+import { desktopBar, desktopPane } from './desktop'
+import { NO_PLAN } from './draw'
+import type { PaneActions } from './draw'
 import {
-  GREY,
-  MAIN_COLOR,
   PAST_LIMIT,
-  SIZE_WORD,
-  UNITS,
   activeSubtask,
   addCall,
   addSubtasks,
-  agentColor,
   allSubtasks,
   applyAgentAction,
   applyUpdates,
   argOf,
-  counts,
+  defaultSelection,
   endCall,
+  exportMarkdown,
   findSubtask,
   finishPlan,
-  fit,
-  fmtClock,
-  fmtDuration,
-  glyphOf,
   hostFor,
-  layoutBar,
-  layoutTimeline,
   nextHint,
-  planCalls,
   planText,
   rekeyCalls,
   replan,
   resultOf,
   retire,
-  rowTime,
-  statsLine,
-  subtaskPieces,
-  unitMs,
-  whoColor,
+  slugOf,
+  statusText,
 } from './model'
 import type { UpdateInput } from './model'
+import { terminalBar, terminalPane } from './terminal'
 
 const PANE = 'progress'
 const TOOL = 'mcp__progress__progress'
@@ -153,13 +143,29 @@ async function attachAgent($: $, agentId: string, now: number): Promise<AgentRun
   return saved.current?.agents[agentId]
 }
 
-/** How many of the latest tool calls the overview lists. */
-const FEED_LIMIT = 10
+/** The view back on the current plan, whichever earlier one was open. */
+const onCurrent = ({ plan: _, ...v }: View): View => v
+/** The view with the bar shown again. */
+const withBar = ({ isBarHidden: _, ...v }: View): View => v
 
-const tabOf = (v: View): Tab => v.tab ?? 'subtask'
+const HELP = `/progress opens the pane on its overview. With a word after it:
+- subtasks: open the pane on the subtasks
+- 2.1: open the pane at that subtask
+- last: open the plan before this one; 2, 3 and so on: the ones before that; current: back to this one
+- status: the plan as text, here in the chat
+- hide: hide the bar while the plan goes on; show: bring it back
+- close: close the pane
+- export: write the plan, with its timings and tool calls, to a Markdown file; a path after it says where
+- clear: end the plan and hide its bar
+- forget: drop the earlier plans and their tool calls
+- help: this list`
 
+/** The words `/progress` takes, beside a subtask's id and an earlier plan's number. */
+const WORDS = ['', 'overview', 'current', 'subtasks', 'subtask', 'status', 'last', 'hide', 'show', 'close', 'export', 'clear', 'forget']
+
+// Opened from the bar or the command, the pane shows the current plan.
 async function openPane($: $, tab: Tab, selected?: string): Promise<void> {
-  await update($, view, (v) => ({ ...v, tab, ...(selected ? { selected, openCall: '' } : {}) }))
+  await update($, view, (v) => ({ ...onCurrent(v), tab, ...(selected ? { selected, openCall: '' } : {}) }))
   const r = await $.ui.open({ id: PANE, title: 'Progress' })
   // Marked open only once the pane is up, so the bar's redraw finds it showing and steps aside.
   await update($, view, (v) => ({ ...v, isPaneOpen: r.isPlaced }))
@@ -175,11 +181,6 @@ const putAway = (bd: Board, now: number): Board => ({
   current: null,
   past: bd.current ? [retire(bd.current, now, 'Cleared'), ...bd.past].slice(0, PAST_LIMIT) : bd.past,
 })
-
-function defaultSelection(plan: Plan): string {
-  const subs = allSubtasks(plan)
-  return (activeSubtask(plan) ?? [...subs].reverse().find((s) => s.status !== 'pending') ?? subs[0])?.id ?? ''
-}
 
 // A plugin tool's result is the text the model reads: a string, never an object.
 type ToolAnswer = { result: string } | { deny: string }
@@ -208,7 +209,8 @@ async function runMainAction($: $, input: Record<string, unknown>, now: number):
       const { planId, moved } = carried
       await update($, calls, (c) => rekeyCalls(c, planId, moved))
     }
-    if (!error) await update($, view, (v) => ({ ...v, selected: '', openCall: '' }))
+    // A new plan is shown: its bar comes back, and the pane leaves an earlier plan.
+    if (!error) await update($, view, (v) => ({ ...withBar(onCurrent(v)), selected: '', openCall: '' }))
   } else if (action === 'update' || action === 'add' || action === 'finish') {
     await saveBoard($, (bd) => {
       const plan = bd.current
@@ -272,8 +274,8 @@ export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'progress',
-      description: 'Open the progress pane on its overview; "/progress clear" hides the bar',
-      argumentHint: '[clear]',
+      description: 'Open the progress pane; "/progress help" lists what else it does',
+      argumentHint: '[status|subtasks|2.1|last|hide|show|close|export|clear|forget|help]',
     })
     await $.tool.register({
       name: 'progress',
@@ -370,19 +372,75 @@ export const register: Register = (on) => {
   }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'progress' }, async ($, e) => {
-    if (e.args.trim() === 'clear') {
-      const now = await $.clock.now()
+    const [word = '', ...rest] = e.args.trim().split(/\s+/)
+    const arg = word.toLowerCase()
+    if (arg === 'help' || arg === '?') return { text: HELP }
+    // A word it does not know is said so first, plan or no plan.
+    if (!WORDS.includes(arg) && !/^\d+(\.\d+)?$/.test(arg)) return { text: `/progress does not know "${word}".\n${HELP}` }
+    const now = await $.clock.now()
+    if (arg === 'clear') {
       await saveBoard($, (bd) => putAway(bd, now))
       await update($, view, (v) => ({ ...v, isPaneOpen: false }))
       await $.ui.close({ id: PANE })
       return { text: 'Progress bar cleared.' }
     }
+    if (arg === 'close') {
+      await update($, view, (v) => ({ ...v, isPaneOpen: false }))
+      await $.ui.close({ id: PANE })
+      return { text: 'Progress pane closed.' }
+    }
     const b = await read($, board)
+    if (arg === 'forget') {
+      const count = b.past.length
+      const kept = b.current ? `${b.current.id}/` : undefined
+      await saveBoard($, (bd) => ({ ...bd, past: [] }))
+      await update($, calls, (c) => Object.fromEntries(Object.entries(c).filter(([key]) => kept !== undefined && key.startsWith(kept))))
+      await update($, view, onCurrent)
+      return { text: count === 0 ? 'No earlier plans to forget.' : `Forgot ${count} earlier ${count === 1 ? 'plan' : 'plans'} and the tool calls made under ${count === 1 ? 'it' : 'them'}.` }
+    }
+    if (arg === 'hide' || arg === 'show') {
+      if (!b.current) return { text: 'No bar to hide or show: no plan is running.' }
+      await update($, view, (v) => (arg === 'hide' ? { ...v, isBarHidden: true } : withBar(v)))
+      return { text: arg === 'hide' ? 'Progress bar hidden. The plan goes on; /progress show brings the bar back.' : 'Progress bar shown.' }
+    }
     const plan = b.current ?? b.past[0]
-    if (!plan) return { text: 'No plan yet. Claude makes one for work with about 3 or more steps.' }
+    if (!plan) return { text: NO_PLAN }
+    if (arg === 'status') return { text: statusText(plan, now) }
+    if (arg === 'export') {
+      const path = rest.join(' ') || `progress-${slugOf(plan.title)}.md`
+      try {
+        await $.fs.write(path, exportMarkdown(plan, await read($, calls), now))
+      } catch (err) {
+        return { text: `Could not write ${path}: ${err instanceof Error ? err.message : String(err)}` }
+      }
+      return { text: `Plan written to ${path}${/^[/~]/.test(path) ? '' : ` in ${await $.session.cwd()}`}.` }
+    }
+    // The plans before the one the pane shows by itself, newest first, as its list has them.
+    const earlier = b.past.filter((p) => p.id !== plan.id)
+    if (arg === 'last' || /^\d+$/.test(arg)) {
+      const picked = earlier[(arg === 'last' ? 1 : Number(arg)) - 1]
+      if (!picked) {
+        return { text: earlier.length === 0 ? 'No earlier plans.' : earlier.length === 1 ? 'There is one earlier plan: /progress last.' : `There are ${earlier.length} earlier plans: /progress last, or /progress 2 to /progress ${earlier.length}.` }
+      }
+      await openPane($, 'overview')
+      await update($, view, (v) => ({ ...v, plan: picked.id, selected: '', openCall: '' }))
+      return { text: `Progress pane opened on an earlier plan: ${picked.title}.` }
+    }
     const v = await read($, view)
-    await openPane($, 'overview', v.selected && findSubtask(plan, v.selected) ? v.selected : defaultSelection(plan))
-    return { text: 'Progress pane opened.' }
+    const selected = v.selected && findSubtask(plan, v.selected) ? v.selected : defaultSelection(plan)
+    if (arg === '' || arg === 'overview' || arg === 'current') {
+      await openPane($, 'overview', selected)
+      return { text: 'Progress pane opened.' }
+    }
+    if (arg === 'subtasks' || arg === 'subtask') {
+      await openPane($, 'subtask', selected)
+      return { text: 'Progress pane opened on the subtasks.' }
+    }
+    // What is left is a subtask's id.
+    const s = findSubtask(plan, arg)
+    if (!s) return { text: `No subtask ${arg} in this plan.` }
+    await openPane($, 'subtask', s.id)
+    return { text: `Progress pane opened at ${s.id} ${s.title}.` }
   })
 
   // The band: the bar alone, hidden while the pane shows the plan in full.
@@ -395,291 +453,29 @@ export const register: Register = (on) => {
     // redraws a hidden bar and brings it back if the pane went away unheard.
     await read($, tick)
     const v = await read($, view)
+    if (v.isBarHidden) return next(e)
     if (v.isPaneOpen && (await isPaneShown($))) return next(e)
     const now = await $.clock.now()
-    const { Box, Text, Button } = $.ui.resolve(e)
-    const items = layoutBar(plan, Math.max(1, e.props.bodyColumns - 1), now)
-    return (
-      <Box flexDirection="row">
-        {items.map((it) => {
-          if (it.kind === 'sep') return <Text color={GREY}>{it.text}</Text>
-          const s = findSubtask(plan, it.id)
-          return (
-            <Button key={`seg-${it.id}`} plain label={`${it.id} ${s?.title ?? ''}: ${s?.status ?? ''}`} onPress={() => openPane($, 'subtask', it.id)}>
-              {it.pieces.map((p) => (
-                <Text color={p.color} dimColor={p.dim}>
-                  {p.text}
-                </Text>
-              ))}
-            </Button>
-          )
-        })}
-      </Box>
-    )
+    const open = (id: string) => openPane($, 'subtask', id)
+    // The desktop app lays out in pixels and a proportional font: it gets a
+    // drawing of its own. Every other surface draws the terminal's cells.
+    if (e.surface === 'desktop') return desktopBar($.ui.resolve(e), { plan, now, open })
+    return terminalBar($.ui.resolve(e), { plan, now, open, columns: Math.max(1, e.props.bodyColumns - 1) })
   })
 
   // The pane: the plan's tree, then the selected subtask's details.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
-    const b = await read($, board)
-    const v = await read($, view)
-    const allCalls = await read($, calls)
+    const data = { board: await read($, board), view: await read($, view), calls: await read($, calls), now: 0 }
     await read($, tick)
-    const now = await $.clock.now()
-    const plan = b.current ?? b.past[0]
-    if (!plan) return <Text dimColor>No plan yet. Claude makes one for work with about 3 or more steps.</Text>
-    const W = Math.max(30, e.props.bodyColumns)
-    const agents = Object.values(plan.agents)
-    const sel = findSubtask(plan, v.selected) ?? findSubtask(plan, defaultSelection(plan))
-    const tab = tabOf(v)
-    const pick = (id: string) => update($, view, (x) => ({ ...x, selected: id, openCall: '' }))
-    /** Shows one subtask's details, with one of its tool calls open. */
-    const showSubtask = (id: string, openCall = '') => update($, view, (x) => ({ ...x, tab: 'subtask' as const, selected: id, openCall }))
-    const whoOf = (by: string) => (by === 'main' ? MAIN_COLOR : plan.agents[by] ? agentColor(plan.agents[by]!) : GREY)
-
-    const tabButton = (t: Tab, label: string) => (
-      <Button key={`tab-${t}`} plain label={label} onPress={() => update($, view, (x) => ({ ...x, tab: t }))}>
-        <Text bold={tab === t} underline={tab === t} dimColor={tab !== t}>
-          {label}
-        </Text>
-      </Button>
-    )
-
-    // The overview: every subtask's execution at once. A timeline lane per
-    // subtask and subagent across the plan's time, then the latest tool calls
-    // from all of them. A click on either opens that subtask's details.
-    const overview = () => {
-      const timeW = 7
-      const avail = W - 2 - 1 - 1 - timeW
-      const labelW = Math.min(26, Math.max(8, Math.round(avail * 0.4)))
-      const trackW = Math.max(4, avail - labelW)
-      const tl = layoutTimeline(plan, trackW, now)
-      const from = fmtClock(tl.start)
-      const to = plan.finishedAt ? fmtClock(tl.end) : 'now'
-      const axis = trackW >= from.length + to.length + 1 ? from + to.padStart(trackW - from.length) : fit(from, trackW)
-      const feed = planCalls(allCalls, plan.id)
-      const resW = Math.min(16, Math.max(6, Math.floor(W / 5)))
-      const argW = Math.max(6, W - 2 - 5 - 7 - 1 - resW)
-      return (
-        <Box flexDirection="column" gap={1}>
-          <Box flexDirection="column" mono>
-            <Text>
-              <Text bold>{fit('Timeline', 2 + labelW)}</Text>
-              <Text dimColor> {axis}</Text>
-            </Text>
-            {tl.lanes.map((l) => (
-              <Button key={l.key} plain label={`${l.label}: ${l.status}`} onPress={() => showSubtask(l.subtaskId)}>
-                {l.isAgent ? <Text>{'  '}</Text> : null}
-                <Text color={l.color}>{glyphOf(l.status)} </Text>
-                <Text dimColor={l.status === 'pending' || l.status === 'skipped'}>{fit(l.label, l.isAgent ? labelW - 2 : labelW)} </Text>
-                {l.track.map((p) => (
-                  <Text color={p.color} dimColor={p.dim}>
-                    {p.text}
-                  </Text>
-                ))}
-                <Text dimColor> {l.time.padStart(timeW)}</Text>
-              </Button>
-            ))}
-          </Box>
-          <Box flexDirection="column">
-            <Text dimColor>
-              {feed.length === 0 ? 'No tool calls yet' : feed.length > FEED_LIMIT ? `Latest tool calls · ${FEED_LIMIT} of ${feed.length}` : `Tool calls · ${feed.length}`}
-            </Text>
-            {feed.slice(0, FEED_LIMIT).map(({ call: c, subtaskId }) => (
-              <Button key={`feed-${c.id}`} plain label={`${subtaskId} ${c.tool} ${c.arg}`} onPress={() => showSubtask(subtaskId, c.id)}>
-                <Text color={whoOf(c.by)}>■ </Text>
-                <Text dimColor>{fit(subtaskId, 4)} </Text>
-                <Text bold>{fit(c.tool, 6)} </Text>
-                <Text>{fit(c.arg, argW)} </Text>
-                <Text color={c.isError ? 'error' : undefined} dimColor={!c.isError}>
-                  {fit(c.res, resW)}
-                </Text>
-              </Button>
-            ))}
-          </Box>
-        </Box>
-      )
+    data.now = await $.clock.now()
+    const act: PaneActions = {
+      showPlan: (id) => update($, view, (x) => ({ ...onCurrent(x), ...(id ? { plan: id } : {}), selected: '', openCall: '' })),
+      pick: (id) => update($, view, (x) => ({ ...x, selected: id, openCall: '' })),
+      showSubtask: (id, openCall = '') => update($, view, (x) => ({ ...x, tab: 'subtask' as const, selected: id, openCall })),
+      setTab: (tab) => update($, view, (x) => ({ ...x, tab })),
+      toggleCall: (id) => update($, view, (x) => ({ ...x, openCall: x.openCall === id ? '' : id })),
     }
-
-    // A row: "› ✓ title…   M ■■■■■■■■     1m 05s"
-    const miniW = W >= 48 ? 12 : 0
-    const timeW = 8
-    const titleW = Math.max(6, W - 2 - 2 - 2 - (miniW ? miniW + 1 : 0) - timeW - 1)
-    const row = (s: Subtask) => {
-      const isSel = sel?.id === s.id
-      const color = whoColor(plan, s)
-      const time = rowTime(plan, s, now)
-      const mini = miniW ? subtaskPieces(plan, s, UNITS[s.size] * 4, now) : []
-      const pad = miniW ? miniW - UNITS[s.size] * 4 : 0
-      return (
-        <Button key={`row-${s.id}`} plain label={`${s.id} ${s.title}: ${s.status}`} onPress={() => pick(s.id)}>
-          <Text bold={isSel}>{isSel ? '› ' : '  '}</Text>
-          <Text color={color}>{glyphOf(s.status)} </Text>
-          <Text bold={isSel} dimColor={s.status === 'pending' || s.status === 'skipped'}>
-            {fit(s.title, titleW)}
-          </Text>
-          <Text dimColor> {s.size} </Text>
-          {mini.map((p) => (
-            <Text color={p.color} dimColor={p.dim}>
-              {p.text}
-            </Text>
-          ))}
-          <Text>{' '.repeat(pad)}</Text>
-          <Text dimColor>{time.padStart(timeW)}</Text>
-        </Button>
-      )
-    }
-
-    const details = (s: Subtask) => {
-      const list = allCalls[`${plan.id}/${s.id}`] ?? []
-      const ranFor = s.startedAt ? fmtDuration((s.endedAt ?? now) - s.startedAt) : ''
-      const est = fmtDuration(UNITS[s.size] * unitMs(plan))
-      const timing = !s.startedAt
-        ? s.endedAt
-          ? `${s.status} at ${fmtClock(s.endedAt)}${s.status === 'done' ? ' · not timed: never marked running' : ''}`
-          : `not started · estimate ~${est}`
-        : s.endedAt
-          ? `started ${fmtClock(s.startedAt)} · took ${ranFor}`
-          : `started ${fmtClock(s.startedAt)} · ${ranFor} so far · estimate ~${est}`
-      const runs = s.agents.map((id) => plan.agents[id]).filter((a): a is AgentRun => !!a)
-      return (
-        <Box flexDirection="column" gap={1} marginTop={1}>
-          <Text dimColor>{'─'.repeat(W)}</Text>
-          <Box flexDirection="column">
-            <Text bold>{s.title}</Text>
-            <Text dimColor>
-              {s.id} · {s.size} {SIZE_WORD[s.size]} · {s.status} · {timing}
-            </Text>
-          </Box>
-          {s.description ? <Text>{s.description}</Text> : null}
-          {s.note ? <Text color={s.status === 'failed' ? 'error' : undefined}>{s.note}</Text> : null}
-          {runs.map((a) => (
-            <Box flexDirection="column">
-              <Text>
-                <Text color={agentColor(a)}>■ </Text>
-                <Text bold>{a.name}</Text>
-                <Text dimColor>
-                  {' '}
-                  · {a.type} · {a.status}
-                  {a.endedAt ? ` · ${fmtDuration(a.endedAt - a.startedAt)}` : ''}
-                </Text>
-              </Text>
-              {(a.steps ?? []).map((st) => (
-                <Text dimColor={st.status === 'pending'}>
-                  {'  '}
-                  <Text color={st.status === 'failed' ? 'error' : agentColor(a)}>{glyphOf(st.status)}</Text> {st.title}
-                </Text>
-              ))}
-              {a.report ? <Text dimColor>{a.report}</Text> : null}
-            </Box>
-          ))}
-          <Box flexDirection="column">
-            <Text dimColor>{list.length ? `Tool calls · ${list.length}` : 'No tool calls yet'}</Text>
-            {list.map((c) => {
-              const isOpen = v.openCall === c.id
-              const who = whoOf(c.by)
-              const resW = Math.min(18, Math.max(6, Math.floor(W / 4)))
-              const argW = Math.max(6, W - 2 - 2 - 7 - resW - 2)
-              return (
-                <Box flexDirection="column">
-                  <Button
-                    key={`call-${c.id}`}
-                    plain
-                    label={`${c.tool} ${c.arg}`}
-                    onPress={() => update($, view, (x) => ({ ...x, openCall: isOpen ? '' : c.id }))}
-                  >
-                    <Text dimColor>{isOpen ? '▾ ' : '▸ '}</Text>
-                    <Text color={who}>■ </Text>
-                    <Text bold>{fit(c.tool, 6)} </Text>
-                    <Text>{fit(c.arg, argW)} </Text>
-                    <Text color={c.isError ? 'error' : undefined} dimColor={!c.isError}>
-                      {fit(c.res, resW)}
-                    </Text>
-                  </Button>
-                  {isOpen ? (
-                    <Box flexDirection="column" paddingLeft={4}>
-                      {c.arg ? <Text dimColor>{c.arg}</Text> : null}
-                      {c.out.map((line) => (
-                        <Text color={line.startsWith('+') ? 'diffAdded' : line.startsWith('-') ? 'diffRemoved' : undefined} dimColor={!/^[+-]/.test(line)}>
-                          {line}
-                        </Text>
-                      ))}
-                    </Box>
-                  ) : null}
-                </Box>
-              )
-            })}
-          </Box>
-        </Box>
-      )
-    }
-
-    const { done, total } = counts(plan)
-    const past = b.past.filter((p) => p.id !== plan.id)
-    return (
-      <Box flexDirection="column">
-        <Box flexDirection="column" marginBottom={1}>
-          <Text bold>{plan.title}</Text>
-          <Text dimColor>
-            {statsLine(plan, now)}
-            {!b.current ? ' · last plan' : ''}
-          </Text>
-          {agents.length > 0 ? (
-            <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
-              <Text>
-                <Text color={MAIN_COLOR}>■</Text> Claude
-              </Text>
-              {agents.map((a) => (
-                <Text>
-                  <Text color={agentColor(a)}>■</Text> {a.name}
-                </Text>
-              ))}
-            </Box>
-          ) : null}
-        </Box>
-        <Box flexDirection="row" columnGap={2} marginBottom={1}>
-          {tabButton('overview', 'Overview')}
-          {tabButton('subtask', 'Subtasks')}
-        </Box>
-        <Box flexDirection="column" overflowY="scroll">
-          {tab === 'overview' ? overview() : null}
-          {tab === 'subtask'
-            ? plan.milestones.map((m) => {
-                const n = m.subtasks.filter((s) => s.status === 'done').length
-                const state = n === m.subtasks.length ? 'done' : m.subtasks.some((s) => s.status !== 'pending') ? `${n} of ${m.subtasks.length}` : ''
-                return (
-                  <Box flexDirection="column">
-                    <Text>
-                      <Text color={GREY}>◆ </Text>
-                      <Text bold>{fit(`${m.id} ${m.title}`, W - 2 - state.length - 1)}</Text> <Text dimColor>{state}</Text>
-                    </Text>
-                    {m.subtasks.map(row)}
-                  </Box>
-                )
-              })
-            : null}
-          {tab === 'subtask' && sel ? details(sel) : null}
-          {past.length > 0 ? (
-            <Box flexDirection="column" marginTop={1}>
-              <Text dimColor>{'─'.repeat(W)}</Text>
-              <Text dimColor>Earlier plans</Text>
-              {past.map((p) => {
-                const c = counts(p)
-                return (
-                  <Text dimColor>
-                    {c.done === c.total ? '✓' : '–'} {fit(p.title, Math.max(6, W - 24))} {c.done}/{c.total} · {fmtDuration(elapsed(p))}
-                  </Text>
-                )
-              })}
-            </Box>
-          ) : null}
-          {done === total && plan.finishedAt && b.current ? <Text dimColor>/progress clear hides the bar.</Text> : null}
-        </Box>
-      </Box>
-    )
+    if (e.surface === 'desktop') return desktopPane($.ui.resolve(e), { ...data, placement: e.props.placement }, act)
+    return terminalPane($.ui.resolve(e), { ...data, columns: e.props.bodyColumns }, act)
   })
-}
-
-function elapsed(p: Plan): number {
-  return (p.finishedAt ?? p.startedAt) - p.startedAt
 }

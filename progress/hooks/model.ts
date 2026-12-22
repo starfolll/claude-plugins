@@ -159,6 +159,12 @@ export function activeSubtask(plan: Plan): Subtask | undefined {
 
 export const firstPending = (plan: Plan): Subtask | undefined => allSubtasks(plan).find((s) => s.status === 'pending')
 
+/** The subtask the pane shows before the person picks one: the running one, else the last that started, else the first. */
+export function defaultSelection(plan: Plan): string {
+  const subs = allSubtasks(plan)
+  return (activeSubtask(plan) ?? [...subs].reverse().find((s) => s.status !== 'pending') ?? subs[0])?.id ?? ''
+}
+
 function setStatus(s: Subtask, status: Status, note: string, now: number): void {
   s.status = status
   if (note) s.note = note
@@ -364,6 +370,9 @@ export function runningFraction(plan: Plan, s: Subtask, now: number): number {
   return Math.min(0.9, Math.max(0, (now - (s.startedAt ?? now)) / est))
 }
 
+/** How long a plan that has ended ran for. */
+export const ranFor = (plan: Plan): number => (plan.finishedAt ?? plan.startedAt) - plan.startedAt
+
 export function fmtDuration(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000))
   if (s < 60) return `${s}s`
@@ -387,6 +396,69 @@ export function statsLine(plan: Plan, now: number): string {
   if (plan.finishedAt) return `${done}/${total} done · finished in ${fmtDuration(elapsed(plan, now))}`
   const left = timeLeft(plan, now)
   return `${done}/${total} done · ${fmtDuration(elapsed(plan, now))}${left === undefined ? '' : ` · ~${fmtDuration(left).replace(/ \d+s$/, '')} left`}`
+}
+
+/** A subtask in one line of text: how it stands, what it is, its size and time, and why it ended as it did. */
+function subtaskLine(plan: Plan, s: Subtask, now: number): string {
+  const time = rowTime(plan, s, now)
+  return `${glyphOf(s.status)} ${s.id} ${s.title} · ${s.size}${time ? ` · ${time}` : ''}${s.note ? ` · ${s.note}` : ''}`
+}
+
+const agentsOf = (plan: Plan, s: Subtask): AgentRun[] => s.agents.map((id) => plan.agents[id]).filter((a): a is AgentRun => !!a)
+
+/**
+ * The plan in text, for the chat: where no pane is drawn it is the whole view.
+ * Lists and blank lines only, so it reads the same as plain lines and as Markdown.
+ */
+export function statusText(plan: Plan, now: number): string {
+  const out = [`${plan.title} · ${statsLine(plan, now)}`]
+  for (const m of plan.milestones) {
+    out.push('', `${m.id} ${m.title}`)
+    for (const s of m.subtasks) {
+      out.push(`- ${subtaskLine(plan, s, now)}`)
+      for (const a of agentsOf(plan, s)) out.push(`  - ${glyphOf(AGENT_STATUS[a.status])} ${a.name} (${a.type}) · ${a.status} · ${fmtDuration((a.endedAt ?? now) - a.startedAt)}`)
+    }
+  }
+  return out.join('\n')
+}
+
+/** A file name from a plan's title: its letters and digits, lowercase, at most 48 characters. */
+export function slugOf(title: string): string {
+  return (
+    title
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48)
+      .replace(/-+$/, '') || 'plan'
+  )
+}
+
+/** One line of a table cell or list item: no line breaks, and no pipe or backtick to end it early. */
+const flat = (s: string) => s.replace(/[|`]/g, ' ').replace(/\s+/g, ' ').trim()
+
+/** The plan as a Markdown document: every subtask with its timing, who worked on it and the tool calls made under it. */
+export function exportMarkdown(plan: Plan, all: Calls, now: number): string {
+  const out = [`# ${plan.title}`, '', statsLine(plan, now), '', `Started ${new Date(plan.startedAt).toISOString()}${plan.finishedAt ? `, finished ${new Date(plan.finishedAt).toISOString()}` : ', still running'}.`]
+  for (const m of plan.milestones) {
+    out.push('', `## ${m.id} ${m.title}`)
+    for (const s of m.subtasks) {
+      out.push('', `### ${glyphOf(s.status)} ${s.id} ${s.title}`, '', `${s.status} · ${s.size} ${SIZE_WORD[s.size]} · ${timingText(plan, s, now)}`)
+      if (s.description) out.push('', s.description)
+      if (s.note) out.push('', `Note: ${s.note}`)
+      for (const a of agentsOf(plan, s)) {
+        out.push('', `**${flat(a.name)}** (${a.type}) · ${a.status} · ${fmtDuration((a.endedAt ?? now) - a.startedAt)}`)
+        if (a.steps?.length) out.push('', ...a.steps.map((st) => `- ${glyphOf(st.status)} ${flat(st.title)}`))
+        if (a.report) out.push('', ...a.report.split('\n').map((l) => `> ${l}`))
+      }
+      const list = all[`${plan.id}/${s.id}`] ?? []
+      if (list.length) {
+        out.push('', '| Tool | Given | Result |', '| --- | --- | --- |')
+        for (const c of list) out.push(`| ${flat(c.tool)} | ${flat(c.arg)} | ${flat(c.res)} |`)
+      }
+    }
+  }
+  return `${out.join('\n')}\n`
 }
 
 /** What the tool answers after a plan: the ids Claude refers to from then on. */
@@ -599,6 +671,17 @@ export function whoColor(plan: Plan, s: Subtask): string {
 export function rowTime(plan: Plan, s: Subtask, now: number): string {
   if (s.startedAt) return fmtDuration((s.endedAt ?? now) - s.startedAt)
   return isTerminal(s.status) ? '' : `~${fmtDuration(UNITS[s.size] * unitMs(plan)).replace(/ \d+s$/, '')}`
+}
+
+/** A subtask's timing in words: when it started and how long it took, or its estimate. */
+export function timingText(plan: Plan, s: Subtask, now: number): string {
+  const ran = s.startedAt ? fmtDuration((s.endedAt ?? now) - s.startedAt) : ''
+  const est = fmtDuration(UNITS[s.size] * unitMs(plan))
+  if (!s.startedAt) {
+    if (!s.endedAt) return `not started · estimate ~${est}`
+    return `${s.status} at ${fmtClock(s.endedAt)}${s.status === 'done' ? ' · not timed: never marked running' : ''}`
+  }
+  return s.endedAt ? `started ${fmtClock(s.startedAt)} · took ${ran}` : `started ${fmtClock(s.startedAt)} · ${ran} so far · estimate ~${est}`
 }
 
 /** The overview's empty track: where nothing ran. */

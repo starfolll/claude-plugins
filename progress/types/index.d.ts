@@ -65,8 +65,19 @@ export type Calls = Record<string, Call[]>
 /** The pane's tabs: every subtask's execution at once, or one subtask's details. */
 export type Tab = 'overview' | 'subtask'
 
-/** `tab` absent reads as `subtask`, the pane's only view before the overview. */
-export type View = { selected: string; openCall: string; isPaneOpen: boolean; tab?: Tab }
+/**
+ * `tab` absent reads as `subtask`, the pane's only view before the overview.
+ * `plan` is the id of an earlier plan the person opened; absent, the pane shows the current one.
+ */
+export type View = {
+  selected: string
+  openCall: string
+  isPaneOpen: boolean
+  tab?: Tab
+  plan?: string
+  /** The person hid the bar with `/progress hide`; the plan goes on. A new plan shows its bar again. */
+  isBarHidden?: boolean
+}
 
 declare module 'claude-code' {
   interface PluginState {
