@@ -10,9 +10,6 @@ reads each plugin straight from here, so an edit takes effect after
 
 ## Install from GitHub
 
-The repository is private: the machine needs a git credential for github.com
-that can read it (an SSH key, or `gh auth login` then `gh auth setup-git`).
-
 ```sh
 claude plugin install progress --marketplace starfolll/claude-plugins
 ```
