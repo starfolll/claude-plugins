@@ -6,6 +6,16 @@ three or more steps, or uses subagents, it sends a plan through the plugin's
 draws that plan as one bar of squares above the prompt and keeps it current as
 Claude works.
 
+## Install
+
+```
+/plugin install progress --marketplace starfolll/claude-plugins
+```
+
+Needs a recent Claude Code: it loads on 2.1.355 and not on 2.1.292.
+
+## The bar
+
 ```
 ■■■■ ■■■■■■■■■ ◆ ■■■■■■■■■■■■ ■■■■■■■■ ■■■■■■■■ ◆ ■■■■■■■■ ■■■■ ◆
 ```
@@ -124,3 +134,7 @@ apps draw the terminal's.
   bar layout, pure), `types/index.d.ts` (state contract).
 - The tests check the tree each surface is given, not how the desktop app
   paints it: look at a change to `hooks/desktop.tsx` in the app.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -2,5 +2,11 @@
   "name": "progress",
   "version": "0.4.0",
   "description": "A minimal progress bar above the prompt for Claude's multi-step work, with milestones, subtasks and subagents; click it for details and an overview of every subtask in a side pane",
+  "author": {
+    "name": "starfolll"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/starfolll/claude-plugins/tree/main/progress",
+  "repository": "https://github.com/starfolll/claude-plugins",
   "types": "./types/index.d.ts"
 }
