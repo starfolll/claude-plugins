@@ -48,7 +48,7 @@ pane shows the same plan in full; it comes back when you close the pane.
 | `/progress status` | Prints the plan in the chat: each subtask with its state, size, time and note, and the subagents under it. |
 | `/progress hide` | Hides the bar while the plan goes on. `/progress show`, or a new plan, brings it back. |
 | `/progress close` | Closes the pane. |
-| `/progress export` | Writes the plan to `progress-<title>.md` in the working folder, with its timings, subagent reports and tool calls. A path after it says where instead. |
+| `/progress export` | Writes the plan to `progress-export.md` in the working folder, with its timings, subagent reports and tool calls, over the file of an earlier export. It takes no path. |
 | `/progress clear` | Ends the plan and hides its bar. |
 | `/progress forget` | Drops the earlier plans and the tool calls made under them. |
 | `/progress help` | Lists these. |
@@ -123,6 +123,33 @@ apps draw the terminal's.
   across the plan's time, then the latest tool calls.
 - Minimized to a widget, the pane shows what is running, the bar and the
   count.
+
+## What the plugin hooks, keeps and writes
+
+The plugin is one hooks module. It makes no network request, starts no
+process, reads no file, and changes no setting, permission or instruction.
+Every hook on an event that is not its own passes the event on unchanged.
+
+| Event | What the hook does |
+| --- | --- |
+| `session.start` | Registers the `progress` tool and the `/progress` command, and starts a 2-second timer that moves the elapsed times while work runs. |
+| `session.end` | On `/clear`, ends the plan and drops the recorded tool calls. |
+| `tool.run`, on its own `progress` tool only | The tool's body: reads the plan or update Claude sent and answers with text. It runs for no other tool. |
+| `tool.call` | While a plan runs, records each tool call under the running subtask: the tool's name, a short form of its argument, and a short form of its result. The call's input and result pass through unchanged, and no call is allowed, refused or rewritten. |
+| `agent.spawn` | Reads the new subagent's id to file it under its subtask. The spawn passes through unchanged. |
+| `agent.report` | Keeps the first 600 characters of a subagent's report for the pane. What the parent receives is unchanged. |
+| `ui.close` | Notes that its own pane closed. The event passes through unchanged. |
+| `command.run`, on `/progress` only | Answers the plugin's own command. |
+| `ui.render`, on the band above the prompt and on its own pane | Draws the bar and the pane. |
+
+- **Kept:** the plan, with the conversation, so `--resume` brings it back;
+  and the recorded tool calls and the pane's view, for the session.
+  `/progress forget` drops the earlier plans and their tool calls; `/clear`
+  ends the plan and drops the recorded tool calls.
+- **Written:** one file, and only when you run `/progress export`:
+  `progress-export.md` in the working folder. It holds the plan, its timings,
+  the subagents' reports and the recorded tool calls, so look through it
+  before you share it.
 
 ## Development
 

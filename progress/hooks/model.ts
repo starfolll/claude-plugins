@@ -428,18 +428,6 @@ export function statusText(plan: Plan, now: number): string {
   return out.join('\n')
 }
 
-/** A file name from a plan's title: its letters and digits, lowercase, at most 48 characters. */
-export function slugOf(title: string): string {
-  return (
-    title
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 48)
-      .replace(/-+$/, '') || 'plan'
-  )
-}
-
 /** One line of a table cell or list item: no line breaks, and no pipe or backtick to end it early. */
 const flat = (s: string) => s.replace(/[|`]/g, ' ').replace(/\s+/g, ' ').trim()
 

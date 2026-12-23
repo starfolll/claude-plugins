@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { AgentInfo, On, ToolCallInput } from 'claude-code'
 
 import { BAND_TOP, CLEAR, EMPTY, MARK, MIN_FILL, tint } from '../hooks/desktop'
-import { GREY, MAIN_COLOR, PALETTE, ONE_ROW_FROM, SKIPPED_BLOCK, TRACK, applyUpdates, buildPlan, hostFor, layoutBar, layoutTimeline, planCalls, rekeyCalls, replan, laneLabelColumns, slugOf, timeLeft, unitMs } from '../hooks/model'
+import { GREY, MAIN_COLOR, PALETTE, ONE_ROW_FROM, SKIPPED_BLOCK, TRACK, applyUpdates, buildPlan, hostFor, layoutBar, layoutTimeline, planCalls, rekeyCalls, replan, laneLabelColumns, timeLeft, unitMs } from '../hooks/model'
 import type { Plan } from '../types'
 
 const TOOL = 'mcp__progress__progress'
@@ -859,10 +859,11 @@ test('/progress takes a word: where the pane opens, the plan as text or as a fil
   const clock = mock.clock(on, { now: 1_000_000 })
   const { shown } = engine(on, [{ id: 'a1', description: '1.2 Find the race', type: 'Explore' }])
   const written: { path: string; data: string }[] = []
+  let refuseWrites = false
   on('fs.write', (_, e) => {
     const w = e as unknown as { path: string; text: string }
-    // Thrown, the hook is skipped and nothing answers the write: the call rejects, as on a folder that is not there.
-    if (w.path.startsWith('/nowhere/')) throw new Error('no such folder')
+    // Thrown, the hook is skipped and nothing answers the write: the call rejects, as in a folder that cannot be written.
+    if (refuseWrites) throw new Error('read-only folder')
     written.push({ path: w.path, data: w.text })
     return { value: undefined } as never
   })
@@ -912,14 +913,16 @@ test('/progress takes a word: where the pane opens, the plan as text or as a fil
   expect(await band.find({ key: 'seg-1.1' })).toBeDefined()
   await say('hide')
 
-  // The plan as a file: named after the plan, or where the person says.
-  expect(await say('export')).toBe('Plan written to progress-fix-the-flaky-test.md in /repo.')
-  expect(await say('export /tmp/out.md')).toBe('Plan written to /tmp/out.md.')
-  expect(await say('export /nowhere/x.md')).toMatch(/^Could not write \/nowhere\/x\.md: /)
+  // The plan as a file: always the one fixed name in the working folder, whatever comes after the word.
+  expect(await say('export')).toBe('Plan written to progress-export.md in /repo.')
+  expect(await say('export /tmp/out.md')).toBe('Plan written to progress-export.md in /repo. export takes no path: it always writes that file.')
   // The engine hands a hook the path in full: a bare name is under the working folder.
   expect(written.length).toBe(2)
-  expect(written[0]!.path).toMatch(/(^|\/)progress-fix-the-flaky-test\.md$/)
-  expect(written[1]!.path).toBe('/tmp/out.md')
+  for (const w of written) expect(w.path).toMatch(/(^|\/)progress-export\.md$/)
+  refuseWrites = true
+  expect(await say('export')).toMatch(/^Could not write progress-export\.md: /)
+  refuseWrites = false
+  expect(written.length).toBe(2)
   const md = written[0]!.data
   expect(md).toMatch(/^# Fix the flaky test\n\n2\/3 done/)
   expect(md).toContain('## 1 Reproduce')
@@ -928,8 +931,6 @@ test('/progress takes a word: where the pane opens, the plan as text or as a fil
   // A call's text cannot break the table's row.
   expect(md).toContain('| Bash | npx jest tee log | ran Bash |')
   expect(md).toContain('Note: not needed')
-  expect(slugOf('  Fix: the “flaky” test!  ')).toBe('fix-the-flaky-test')
-  expect(slugOf('!!!')).toBe('plan')
 
   // A new plan shows its bar again. The first is now the earlier one.
   await run($, { action: 'plan', title: 'Write the changelog', milestones: [{ title: 'Write', subtasks: [{ title: 'Draft it', size: 'S' }, { title: 'Proofread', size: 'S' }, { title: 'Post it', size: 'S' }] }] })

@@ -1,6 +1,9 @@
 {
   "name": "starfolll-plugins",
-  "owner": { "name": "starfolll" },
+  "description": "Plugins for Claude Code: a progress bar and pane for Claude's multi-step work",
+  "owner": {
+    "name": "starfolll"
+  },
   "plugins": [
     {
       "name": "progress",

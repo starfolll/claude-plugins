@@ -26,12 +26,13 @@ import {
   replan,
   resultOf,
   retire,
-  slugOf,
   statusText,
 } from './model'
 import type { UpdateInput } from './model'
 import { terminalBar, terminalPane } from './terminal'
 
+// The pane's id and the tool's full name. A hook's matcher spells each out as
+// text, not by these names: the plugin directory reads a matcher only as written.
 const PANE = 'progress'
 const TOOL = 'mcp__progress__progress'
 
@@ -42,10 +43,12 @@ const calls = atom({ plugin: 'progress', key: 'calls' } as const, {} as Calls, {
 const view = atom({ plugin: 'progress', key: 'view' } as const, { selected: '', openCall: '', isPaneOpen: false } as View)
 const tick = atom({ plugin: 'progress', key: 'now' } as const, 0)
 
-type $ = EngineInterface
+type Engine = EngineInterface
 
 /** The plan is kept with the conversation, so `--resume` brings it back. */
-const saveBoard = ($: $, change: (b: Board) => Board) => update($, board, change, { lasts: 'transcript' })
+async function saveBoard($: Engine, change: (b: Board) => Board): Promise<Board> {
+  return update($, board, change, { lasts: 'transcript' })
+}
 
 const DESCRIPTION = `Shows the user a progress bar of your work, drawn above the prompt: milestones (phases) holding subtasks. Clicking it opens a pane with each subtask's details and the tool calls made under it.
 
@@ -109,13 +112,14 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T
  * Files a subagent under its subtask (see hostFor) when it is spawned, or at
  * its first tool call for one no spawn hook saw.
  */
-async function attachAgent($: $, agentId: string, now: number): Promise<AgentRun | undefined> {
+async function attachAgent($: Engine, agentId: string, now: number): Promise<AgentRun | undefined> {
   const b = await read($, board)
   const plan = b.current
   if (!plan || plan.finishedAt) return undefined
   if (plan.agents[agentId]) return plan.agents[agentId]
   // The engine's own forks (compaction, memory) carry ids no list names.
-  const info = (await $.agent.list()).find((a) => a.id === agentId)
+  const agents = await $.agent.list()
+  const info = agents.find((a) => a.id === agentId)
   if (!info) return undefined
   const saved = await saveBoard($, (bd) => {
     const p = bd.current
@@ -155,7 +159,7 @@ const HELP = `/progress opens the pane on its overview. With a word after it:
 - status: the plan as text, here in the chat
 - hide: hide the bar while the plan goes on; show: bring it back
 - close: close the pane
-- export: write the plan, with its timings and tool calls, to a Markdown file; a path after it says where
+- export: write the plan, with its timings and tool calls, to progress-export.md in the working folder
 - clear: end the plan and hide its bar
 - forget: drop the earlier plans and their tool calls
 - help: this list`
@@ -164,7 +168,7 @@ const HELP = `/progress opens the pane on its overview. With a word after it:
 const WORDS = ['', 'overview', 'current', 'subtasks', 'subtask', 'status', 'last', 'hide', 'show', 'close', 'export', 'clear', 'forget']
 
 // Opened from the bar or the command, the pane shows the current plan.
-async function openPane($: $, tab: Tab, selected?: string): Promise<void> {
+async function openPane($: Engine, tab: Tab, selected?: string): Promise<void> {
   await update($, view, (v) => ({ ...onCurrent(v), tab, ...(selected ? { selected, openCall: '' } : {}) }))
   const r = await $.ui.open({ id: PANE, title: 'Progress' })
   // Marked open only once the pane is up, so the bar's redraw finds it showing and steps aside.
@@ -172,8 +176,9 @@ async function openPane($: $, tab: Tab, selected?: string): Promise<void> {
 }
 
 /** Whether the pane is open and in front: the engine is asked, so a stale flag never hides the bar for good. */
-async function isPaneShown($: $): Promise<boolean> {
-  return (await $.ui.panes()).some((p) => p.id === PANE && p.isShown)
+async function isPaneShown($: Engine): Promise<boolean> {
+  const panes = await $.ui.panes()
+  return panes.some((p) => p.id === PANE && p.isShown)
 }
 
 /** Clears the bar: the current plan ends and joins the earlier ones. */
@@ -186,7 +191,7 @@ const putAway = (bd: Board, now: number): Board => ({
 type ToolAnswer = { result: string } | { deny: string }
 const answer = (text: string): ToolAnswer => ({ result: text })
 
-async function runMainAction($: $, input: Record<string, unknown>, now: number): Promise<ToolAnswer> {
+async function runMainAction($: Engine, input: Record<string, unknown>, now: number): Promise<ToolAnswer> {
   const action = input.action
   let message = ''
   let error = ''
@@ -247,7 +252,7 @@ async function runMainAction($: $, input: Record<string, unknown>, now: number):
   return error ? { deny: error } : answer(message)
 }
 
-async function runAgentAction($: $, agentId: string, input: Record<string, unknown>, now: number): Promise<ToolAnswer> {
+async function runAgentAction($: Engine, agentId: string, input: Record<string, unknown>, now: number): Promise<ToolAnswer> {
   const agent = await attachAgent($, agentId, now)
   if (!agent) return answer('Noted. Nothing is shown: the main conversation has no plan running.')
   let message = ''
@@ -270,6 +275,20 @@ async function runAgentAction($: $, agentId: string, input: Record<string, unkno
   return error ? { deny: error } : answer(message)
 }
 
+/** Moves the clock the drawings read, while a subtask or a subagent runs. */
+async function keepTime($: Engine): Promise<void> {
+  const b = await read($, board)
+  const p = b.current
+  if (!p || p.finishedAt) return
+  const busy = allSubtasks(p).some((s) => s.status === 'running') || Object.values(p.agents).some((a) => a.status === 'running')
+  if (!busy) return
+  const now = await $.clock.now()
+  await update($, tick, () => now)
+}
+
+/** What `/progress export` writes: one file of this name in the working folder, written over each time. */
+const EXPORT_FILE = 'progress-export.md'
+
 export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -287,16 +306,7 @@ export const register: Register = (on) => {
     })
     // Keeps elapsed time and running fills moving while something runs.
     $.clock.every(2000, () => {
-      void (async () => {
-        const b = await read($, board)
-        const p = b.current
-        if (!p || p.finishedAt) return
-        const busy = allSubtasks(p).some((s) => s.status === 'running') || Object.values(p.agents).some((a) => a.status === 'running')
-        if (busy) {
-          const now = await $.clock.now()
-          await update($, tick, () => now)
-        }
-      })().catch(() => {})
+      void keepTime($).catch(() => {})
     })
     return next(e)
   })
@@ -310,10 +320,12 @@ export const register: Register = (on) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  on('tool.run', { tool: TOOL }, async ($, e) => {
+  // The body of the plugin's own tool, and of no other: nothing here decides whether a tool may run.
+  on('tool.run', { tool: 'mcp__progress__progress' }, async ($, e) => {
     const input = e as unknown as Record<string, unknown>
     const now = await $.clock.now()
-    return e.agentId ? runAgentAction($, e.agentId, input, now) : runMainAction($, input, now)
+    if (e.agentId) return runAgentAction($, e.agentId, input, now)
+    return runMainAction($, input, now)
   })
 
   // Files each tool call under the subtask that is running in its loop.
@@ -349,7 +361,10 @@ export const register: Register = (on) => {
   // known, even if its first tool call comes after Claude has moved on.
   on('agent.spawn', async ($, e, next) => {
     const r = await next(e)
-    if (r.agentId) await attachAgent($, r.agentId, await $.clock.now())
+    if (r.agentId) {
+      const now = await $.clock.now()
+      await attachAgent($, r.agentId, now)
+    }
     return r
   }).catch(($, e, next) => next(e))
 
@@ -407,13 +422,15 @@ export const register: Register = (on) => {
     if (!plan) return { text: NO_PLAN }
     if (arg === 'status') return { text: statusText(plan, now) }
     if (arg === 'export') {
-      const path = rest.join(' ') || `progress-${slugOf(plan.title)}.md`
+      // One fixed file in the working folder, and no path from the person: the plugin writes nowhere else.
+      const text = exportMarkdown(plan, await read($, calls), now)
       try {
-        await $.fs.write(path, exportMarkdown(plan, await read($, calls), now))
+        await $.fs.write('progress-export.md', text)
       } catch (err) {
-        return { text: `Could not write ${path}: ${err instanceof Error ? err.message : String(err)}` }
+        return { text: `Could not write ${EXPORT_FILE}: ${err instanceof Error ? err.message : String(err)}` }
       }
-      return { text: `Plan written to ${path}${/^[/~]/.test(path) ? '' : ` in ${await $.session.cwd()}`}.` }
+      const folder = await $.session.cwd()
+      return { text: `Plan written to ${EXPORT_FILE} in ${folder}.${rest.length ? ' export takes no path: it always writes that file.' : ''}` }
     }
     // The plans before the one the pane shows by itself, newest first, as its list has them.
     const earlier = b.past.filter((p) => p.id !== plan.id)
@@ -459,12 +476,13 @@ export const register: Register = (on) => {
     const open = (id: string) => openPane($, 'subtask', id)
     // The desktop app lays out in pixels and a proportional font: it gets a
     // drawing of its own. Every other surface draws the terminal's cells.
-    if (e.surface === 'desktop') return desktopBar($.ui.resolve(e), { plan, now, open })
-    return terminalBar($.ui.resolve(e), { plan, now, open, columns: Math.max(1, e.props.bodyColumns - 1) })
+    const els = $.ui.resolve(e)
+    if (e.surface === 'desktop') return desktopBar(els, { plan, now, open })
+    return terminalBar(els, { plan, now, open, columns: Math.max(1, e.props.bodyColumns - 1) })
   })
 
   // The pane: the plan's tree, then the selected subtask's details.
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+  on('ui.render', { component: 'Pane', requestId: 'progress' }, async ($, e) => {
     const data = { board: await read($, board), view: await read($, view), calls: await read($, calls), now: 0 }
     await read($, tick)
     data.now = await $.clock.now()
@@ -475,7 +493,8 @@ export const register: Register = (on) => {
       setTab: (tab) => update($, view, (x) => ({ ...x, tab })),
       toggleCall: (id) => update($, view, (x) => ({ ...x, openCall: x.openCall === id ? '' : id })),
     }
-    if (e.surface === 'desktop') return desktopPane($.ui.resolve(e), { ...data, placement: e.props.placement, columns: e.props.bodyColumns }, act)
-    return terminalPane($.ui.resolve(e), { ...data, columns: e.props.bodyColumns }, act)
+    const els = $.ui.resolve(e)
+    if (e.surface === 'desktop') return desktopPane(els, { ...data, placement: e.props.placement, columns: e.props.bodyColumns }, act)
+    return terminalPane(els, { ...data, columns: e.props.bodyColumns }, act)
   })
 }
