@@ -48,7 +48,7 @@ pane shows the same plan in full; it comes back when you close the pane.
 | `/progress status` | Prints the plan in the chat: each subtask with its state, size, time and note, and the subagents under it. |
 | `/progress hide` | Hides the bar while the plan goes on. `/progress show`, or a new plan, brings it back. |
 | `/progress close` | Closes the pane. |
-| `/progress export` | Writes the plan to `progress-export.md` in the working folder, with its timings, subagent reports and tool calls, over the file of an earlier export. It takes no path. |
+| `/progress save` | Writes the plan to `progress-plan.md` in the working folder, with its timings, subagent reports and tool calls, over the file an earlier save wrote. It takes no path. |
 | `/progress clear` | Ends the plan and hides its bar. |
 | `/progress forget` | Drops the earlier plans and the tool calls made under them. |
 | `/progress help` | Lists these. |
@@ -146,8 +146,8 @@ Every hook on an event that is not its own passes the event on unchanged.
   and the recorded tool calls and the pane's view, for the session.
   `/progress forget` drops the earlier plans and their tool calls; `/clear`
   ends the plan and drops the recorded tool calls.
-- **Written:** one file, and only when you run `/progress export`:
-  `progress-export.md` in the working folder. It holds the plan, its timings,
+- **Written:** one file, and only when you run `/progress save`:
+  `progress-plan.md` in the working folder. It holds the plan, its timings,
   the subagents' reports and the recorded tool calls, so look through it
   before you share it.
 

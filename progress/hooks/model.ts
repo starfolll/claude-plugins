@@ -85,7 +85,7 @@ export function replan(
     if (subs.length === 0) return `milestone ${id} has no subtasks`
     const subtasks: Subtask[] = []
     for (const [si, s] of subs.entries()) {
-      const made = subtaskFrom(s, `${id}.${si + 1}`)
+      const made = subtaskFrom(s, [id, si + 1].join('.'))
       if (typeof made === 'string') return made
       subtasks.push(made)
     }
@@ -241,7 +241,7 @@ export function addSubtasks(plan: Plan, input: { milestone?: unknown; title?: un
     next.milestones.push(target)
   }
   for (const s of subs) {
-    const made = subtaskFrom(s, `${target.id}.${target.subtasks.length + 1}`)
+    const made = subtaskFrom(s, [target.id, target.subtasks.length + 1].join('.'))
     if (typeof made === 'string') return made
     target.subtasks.push(made)
   }
@@ -316,7 +316,7 @@ export function applyAgentAction(agent: AgentRun, input: Record<string, unknown>
     const { done, errors } = applyTo(steps, updates, now)
     if (done.length === 0) return errors.join('; ') || 'no updates'
     next.steps = steps
-    return { agent: next, message: `Updated ${done.join(', ')}.${errors.length ? ` Not applied: ${errors.join('; ')}.` : ''}` }
+    return { agent: next, message: ['Updated ', done.join(', '), '.', errors.length ? ` Not applied: ${errors.join('; ')}.` : ''].join('') }
   }
   if (action === 'add') {
     const subs = Array.isArray(input.subtasks) ? (input.subtasks as SubtaskInput[]) : []
@@ -432,7 +432,7 @@ export function statusText(plan: Plan, now: number): string {
 const flat = (s: string) => s.replace(/[|`]/g, ' ').replace(/\s+/g, ' ').trim()
 
 /** The plan as a Markdown document: every subtask with its timing, who worked on it and the tool calls made under it. */
-export function exportMarkdown(plan: Plan, all: Calls, now: number): string {
+export function planMarkdown(plan: Plan, all: Calls, now: number): string {
   const out = [`# ${plan.title}`, '', statsLine(plan, now), '', `Started ${new Date(plan.startedAt).toISOString()}${plan.finishedAt ? `, finished ${new Date(plan.finishedAt).toISOString()}` : ', still running'}.`]
   for (const m of plan.milestones) {
     out.push('', `## ${m.id} ${m.title}`)

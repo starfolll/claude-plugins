@@ -914,13 +914,13 @@ test('/progress takes a word: where the pane opens, the plan as text or as a fil
   await say('hide')
 
   // The plan as a file: always the one fixed name in the working folder, whatever comes after the word.
-  expect(await say('export')).toBe('Plan written to progress-export.md in /repo.')
-  expect(await say('export /tmp/out.md')).toBe('Plan written to progress-export.md in /repo. export takes no path: it always writes that file.')
+  expect(await say('save')).toBe('Plan written to progress-plan.md in /repo.')
+  expect(await say('save /tmp/out.md')).toBe('Plan written to progress-plan.md in /repo. It takes no path: it always writes that file.')
   // The engine hands a hook the path in full: a bare name is under the working folder.
   expect(written.length).toBe(2)
-  for (const w of written) expect(w.path).toMatch(/(^|\/)progress-export\.md$/)
+  for (const w of written) expect(w.path).toMatch(/(^|\/)progress-plan\.md$/)
   refuseWrites = true
-  expect(await say('export')).toMatch(/^Could not write progress-export\.md: /)
+  expect(await say('save')).toMatch(/^Could not write progress-plan\.md: /)
   refuseWrites = false
   expect(written.length).toBe(2)
   const md = written[0]!.data

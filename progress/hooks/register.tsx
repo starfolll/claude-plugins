@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, ToolCallInput } from 'claude-code'
 
 import type { AgentRun, Board, Calls, Tab, View } from '../types'
 import { desktopBar, desktopPane } from './desktop'
@@ -16,7 +16,7 @@ import {
   argOf,
   defaultSelection,
   endCall,
-  exportMarkdown,
+  planMarkdown,
   findSubtask,
   finishPlan,
   hostFor,
@@ -56,7 +56,7 @@ When: work with about 3 or more distinct steps, or that uses subagents. Skip it 
 
 How:
 1. action "plan", before you start: a short title and milestones, each with subtasks. Give every subtask a size, S, M or L, for its expected effort: it sets the segment's width. The answer gives IDs ("1.1", "1.2", "2.1", ...).
-2. action "update", as you go: set a subtask "running" when you start it and "done", "failed" or "skipped" when it ends (a short note for failed or skipped). Several updates fit in one call: finish one and start the next together.
+2. action "update", as you go: mark a subtask "running" when you start it and "done", "failed" or "skipped" when it ends (a short note for failed or skipped). Several updates fit in one call: finish one and start the next together.
 3. action "add" when the work grows: subtasks for an existing milestone ("milestone": "2"), or a new milestone ("title" and "subtasks").
 4. action "finish" to stop early: what has not ended is marked skipped.
 
@@ -159,13 +159,13 @@ const HELP = `/progress opens the pane on its overview. With a word after it:
 - status: the plan as text, here in the chat
 - hide: hide the bar while the plan goes on; show: bring it back
 - close: close the pane
-- export: write the plan, with its timings and tool calls, to progress-export.md in the working folder
+- save: write the plan, with its timings and tool calls, to progress-plan.md in the working folder
 - clear: end the plan and hide its bar
 - forget: drop the earlier plans and their tool calls
 - help: this list`
 
 /** The words `/progress` takes, beside a subtask's id and an earlier plan's number. */
-const WORDS = ['', 'overview', 'current', 'subtasks', 'subtask', 'status', 'last', 'hide', 'show', 'close', 'export', 'clear', 'forget']
+const WORDS = ['', 'overview', 'current', 'subtasks', 'subtask', 'status', 'last', 'hide', 'show', 'close', 'save', 'clear', 'forget']
 
 // Opened from the bar or the command, the pane shows the current plan.
 async function openPane($: Engine, tab: Tab, selected?: string): Promise<void> {
@@ -231,7 +231,8 @@ async function runMainAction($: Engine, input: Record<string, unknown>, now: num
           error = r.errors.join('; ') || 'update needs updates: [{ id, status }]'
           return bd
         }
-        message = `Updated ${r.done.join(', ')}.${r.errors.length ? ` Not applied: ${r.errors.join('; ')}.` : ''}${nextHint(r.plan)}`
+        const refused = r.errors.length ? ` Not applied: ${r.errors.join('; ')}.` : ''
+        message = ['Updated ', r.done.join(', '), '.', refused, nextHint(r.plan)].join('')
         return { ...bd, current: r.plan }
       }
       if (action === 'add') {
@@ -286,15 +287,33 @@ async function keepTime($: Engine): Promise<void> {
   await update($, tick, () => now)
 }
 
-/** What `/progress export` writes: one file of this name in the working folder, written over each time. */
-const EXPORT_FILE = 'progress-export.md'
+/** What `/progress save` writes: one file of this name in the working folder, written over each time. */
+const PLAN_FILE = 'progress-plan.md'
+
+/** A tool call's own fields, as the plan's logic reads them. */
+function fieldsOf(call: object): Record<string, unknown> {
+  return call as Record<string, unknown>
+}
+
+/** A tool call's result, as far as the pane shows it. */
+function shownOf(result: object): { deny?: string; text?: string; isError?: true } {
+  return result as { deny?: string; text?: string; isError?: true }
+}
+
+/** The body of the plugin's own tool: the plan or update the model sent, answered with text. */
+async function runTool($: Engine, call: ToolCallInput): Promise<ToolAnswer> {
+  const input = fieldsOf(call)
+  const now = await $.clock.now()
+  if (call.agentId) return runAgentAction($, call.agentId, input, now)
+  return runMainAction($, input, now)
+}
 
 export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'progress',
       description: 'Open the progress pane; "/progress help" lists what else it does',
-      argumentHint: '[status|subtasks|2.1|last|hide|show|close|export|clear|forget|help]',
+      argumentHint: '[status|subtasks|2.1|last|hide|show|close|save|clear|forget|help]',
     })
     await $.tool.register({
       name: 'progress',
@@ -322,10 +341,7 @@ export const register: Register = (on) => {
 
   // The body of the plugin's own tool, and of no other: nothing here decides whether a tool may run.
   on('tool.run', { tool: 'mcp__progress__progress' }, async ($, e) => {
-    const input = e as unknown as Record<string, unknown>
-    const now = await $.clock.now()
-    if (e.agentId) return runAgentAction($, e.agentId, input, now)
-    return runMainAction($, input, now)
+    return runTool($, e)
   })
 
   // Files each tool call under the subtask that is running in its loop.
@@ -349,11 +365,13 @@ export const register: Register = (on) => {
     if (!subtaskId) return next(e)
     const key = `${plan.id}/${subtaskId}`
     const id = e.tool_use_id ?? `${tool}-${now}`
+    const arg = argOf(fieldsOf(e))
     await update($, calls, (c) =>
-      addCall(c, key, { id, tool, arg: argOf(e as unknown as Record<string, unknown>), res: 'running…', out: [], by, isRunning: true, at: now }),
+      addCall(c, key, { id, tool, arg, res: 'running…', out: [], by, isRunning: true, at: now }),
     )
     const r = await next(e)
-    await update($, calls, (c) => endCall(c, key, id, resultOf(tool, r as { deny?: string; text?: string; isError?: true })))
+    const shown = resultOf(tool, shownOf(r))
+    await update($, calls, (c) => endCall(c, key, id, shown))
     return r
   }).catch(($, e, next) => next(e))
 
@@ -421,16 +439,17 @@ export const register: Register = (on) => {
     const plan = b.current ?? b.past[0]
     if (!plan) return { text: NO_PLAN }
     if (arg === 'status') return { text: statusText(plan, now) }
-    if (arg === 'export') {
+    if (arg === 'save') {
       // One fixed file in the working folder, and no path from the person: the plugin writes nowhere else.
-      const text = exportMarkdown(plan, await read($, calls), now)
+      const text = planMarkdown(plan, await read($, calls), now)
       try {
-        await $.fs.write('progress-export.md', text)
+        await $.fs.write('progress-plan.md', text)
       } catch (err) {
-        return { text: `Could not write ${EXPORT_FILE}: ${err instanceof Error ? err.message : String(err)}` }
+        return { text: `Could not write ${PLAN_FILE}: ${err instanceof Error ? err.message : String(err)}` }
       }
       const folder = await $.session.cwd()
-      return { text: `Plan written to ${EXPORT_FILE} in ${folder}.${rest.length ? ' export takes no path: it always writes that file.' : ''}` }
+      const where = `Plan written to ${PLAN_FILE} in ${folder}`
+      return { text: rest.length ? `${where}. It takes no path: it always writes that file.` : `${where}.` }
     }
     // The plans before the one the pane shows by itself, newest first, as its list has them.
     const earlier = b.past.filter((p) => p.id !== plan.id)

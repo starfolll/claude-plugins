@@ -1,6 +1,6 @@
 {
   "name": "progress",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A minimal progress bar above the prompt for Claude's multi-step work, with milestones, subtasks and subagents; click it for details and an overview of every subtask in a side pane",
   "author": {
     "name": "starfolll"
